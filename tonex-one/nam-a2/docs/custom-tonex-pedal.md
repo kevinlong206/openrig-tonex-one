@@ -61,7 +61,9 @@ What makes 48 kHz fit (the first attempt overloaded at 85-115% CPU and dropped e
   SDRAM while the CPU sums the current one: level 4 into DTCM (12 KB), levels 2-3 into OCRAM2.
   Loads are chains of 64-byte minor loops at the lowest channel priorities, and the codec's SAI
   channels are raised above them (`codec_ik129.c`), so audio DMA is never held up. A load that
-  never completes turns DMA off for that level and the CPU path takes over.
+  never completes turns DMA off for that level and the CPU path takes over. DMA reads SDRAM, not
+  the CPU's write-back cache, so each new input or impulse spectrum slot is cleaned from the
+  D-cache (`cr_dc_clean_slot`) before a load can read it; without that the reverb was garbled.
 
 Measured on the pedal with one NAM capture, Mix 24, 12-frame blocks (48 kHz stereo):
 

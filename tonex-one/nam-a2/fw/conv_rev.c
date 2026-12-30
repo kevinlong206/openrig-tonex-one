@@ -575,6 +575,22 @@ CR_TEXT static void cr_dc_inval(const void *p, size_t n) {
 #endif
 }
 
+/* Writes the D-cache's dirty lines of n fp16 values at p back to SDRAM, at every chunk (stride cst)
+ * of a chunk-major spectrum: DMA reads SDRAM, not the CPU's write-back cache. */
+CR_TEXT static void cr_dc_clean_slot(const cr_lvl_t *L, const cr_h *p, uint32_t n, uint32_t cst) {
+#if CR_DMA_ON
+    if (!L->dma) return;
+    __asm__ volatile("dsb" ::: "memory");
+    for (uint32_t c = 0u; c < L->bins; c += CR_KC, p += cst) {
+        uintptr_t a = (uintptr_t)p & ~(uintptr_t)31u, e = (uintptr_t)(p + n);
+        for (; a < e; a += 32u) *(volatile uint32_t *)0xE000EF68u = (uint32_t)a; /* DCCMVAC */
+    }
+    __asm__ volatile("dsb" ::: "memory");
+#else
+    (void)L; (void)p; (void)n; (void)cst;
+#endif
+}
+
 /* Starts loading bin chunk c of level l (np partitions of H, all slots of X) into dbuf[b]. */
 CR_TEXT static void cr_dma_load(cr_lvl_t *L, uint32_t l, uint32_t c, uint32_t b, uint32_t np) {
     const uint32_t ch = CR_DMA_CH0 + 2u * (CR_LEVELS - 1u - l); /* shorter deadline, higher priority */
@@ -748,7 +764,11 @@ CR_TEXT static void cr_job_run(cr_t *g, cr_lvl_t *L, uint32_t budget) {
             cr_post(g->tws, L->w, L->lg - 1u, &L->X[(size_t)L->head * L->xs_h], 2u, L->xc_h, L->pos, L->pos + n);
             L->pos += n;
             left = cr_sub(left, n * CR_W_POST);
-            if (L->pos == kend) { L->phase = JP_CMAC; L->pos = 0u; }
+            if (L->pos == kend) {
+                cr_dc_clean_slot(L, &L->X[(size_t)L->head * L->xs_h], L->xs_h, L->xc_h);
+                L->phase = JP_CMAC;
+                L->pos = 0u;
+            }
             break;
         }
         case JP_CMAC: {
@@ -832,6 +852,7 @@ CR_TEXT static void cr_job_drop(cr_lvl_t *L) {
     if (L->phase == JP_FWD || L->phase == JP_POST)
         for (uint32_t c = 0u; c < L->bins; c += CR_KC)
             memset(&L->X[(size_t)(c / CR_KC) * L->xc_h + (size_t)L->head * L->xs_h], 0, (size_t)L->xs_h * sizeof(cr_h));
+    if (L->phase == JP_FWD || L->phase == JP_POST) cr_dc_clean_slot(L, &L->X[(size_t)L->head * L->xs_h], L->xs_h, L->xc_h);
     L->phase = JP_IDLE;
 }
 
@@ -1309,6 +1330,7 @@ CR_TEXT int conv_rev_build_step(void) {
     if (g->channels == 1u) cr_post(g->tws, L->w, L->lg - 1u, h + 2u, 4u, L->hc_h, g->b_pos, g->b_pos + n);
     g->b_pos += n;
     if (g->b_pos < kend) return 1;
+    cr_dc_clean_slot(L, h, L->hs_h, L->hc_h);
     g->b_phase = 0u;
     memset(&g->b_f, 0, sizeof(g->b_f));
     if (++g->b_ch >= g->channels) { g->b_ch = 0u; g->b_part++; }
