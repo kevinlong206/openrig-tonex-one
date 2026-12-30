@@ -1,8 +1,8 @@
 # Custom TONEX Pedal build (local branch `custom/tonex-pedal`)
 
 Local changes on top of OpenRig v1.6.2 (firmware v1.4.16) for the full-size TONEX Pedal (`ik129`).
-The build is loaded into RAM only (`ik129_boot.py`); nothing here installs to flash. A power cycle
-returns the pedal to the firmware installed on it, and clears the NAM and IR uploads below.
+This build is installed to the pedal's flash (below). Presets, captures and settings saved on it
+persist; IR Reverb impulses are SDRAM-only and are reloaded after every boot.
 
 ## Pedal features
 
@@ -25,14 +25,34 @@ returns the pedal to the firmware installed on it, and clears the NAM and IR upl
 - **USB input 3 (dry DI).** In 24-bit High-Speed USB mode the pedal records stereo wet on inputs 1/2
   and the raw guitar (before input trim, amp and effects) on input 3. The desktop DI looper uses it.
 - **Editor.** `cargo build -p tonex-one-software --features custom-pedal-ram` makes Step 1 RAM-boot
-  this local image on a TONEX Pedal, and loads `megadsp-favorites/ir-pedal` as the IR favorites.
+  this local image on a TONEX Pedal, and loads `megadsp-favorites/ir-pedal` as the IR favorites
+  after every boot (RAM or flash). Its Step 3 installs the app's release firmware, not this build.
 
 ## Loading
 
 ```bash
 python tonex-one/nam-a2/fw/build_and_boot.py --board ik129 --build-only
-../megadsp-favorites/load_pedal.sh   # RAM-boots, uploads NAM and IR favorites, enables reverb
+../megadsp-favorites/load_pedal.sh   # RAM-boots unless OpenRig runs from flash; uploads favorites
 ```
+
+## Installing to flash
+
+`pod-midi`'s `install_firmware` example runs the app's Step 3 installer (`run_install`) with the
+local images. It refuses without a verified stock backup of the same pedal, and the pedal must be
+running OpenRig (RAM boot) first. The pedal verifies the written image's SHA-256 and keeps running;
+SysEx `RUN` (`7F 52 55 4E`) or a power cycle then starts the installed build.
+
+```bash
+cd tonex-one/software
+cargo run -p pod-midi --example install_firmware -- pedal \
+  ../nam-a2/fw/build_ik129/ik129.bin ../nam-a2/fw/build_ik129/ik129.cold.bin \
+  assets/firmware/boot_stub.bin assets/firmware/a2lite.namb \
+  "$HOME/Library/Application Support/openrig/tonex-one/backups/tonex_pedal_stock_<id>.bin"
+```
+
+On a flash boot the cold blob is read from QSPI and `.ext_ocram` (IR Reverb code) is copied into
+OCRAM2 from it, as on a RAM boot. Autosave starts off on a fresh install. Back to IK's firmware:
+the editor's Restore with the same backup; footswitch B + power always reaches the ROM loader.
 
 `deps/` (NXP headers, `tone3000-embedded`) and `bench/inline_fmaxf.h` are local build
 dependencies and are not committed.

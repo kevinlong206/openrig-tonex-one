@@ -5622,8 +5622,9 @@ impl TonexManager {
         }
         self.keep_drafts(false);
         self.pump_auto_push();
+        // Impulses live in SDRAM only: reload them after every boot, from RAM or from flash.
         #[cfg(feature = "custom-pedal-ram")]
-        if !self.tried_ir_bank && self.has_custom_panel() && self.fw_from_flash == Some(false)
+        if !self.tried_ir_bank && self.has_custom_panel() && self.fw_from_flash.is_some()
             && self.reverb_status.is_some_and(|s| s.capacity > 0 && s.count < s.capacity && s.state == 0)
             && self.can_upload_reverb()
         {
