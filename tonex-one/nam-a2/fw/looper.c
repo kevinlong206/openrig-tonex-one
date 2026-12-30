@@ -56,6 +56,9 @@ static loop_t   g_loop[LOOP_N];
 static uint8_t  g_sel;   /* 0..2, or SEL_ALL */
 static uint8_t  g_ready;
 static uint8_t  g_restart;
+#define LOOP_END_FADE 480u   /* 10 ms: the gain ramp (1/96 per frame) is below 1% by the cycle's top */
+#define LOOP_NO_STOP 0xFFFFFFFFu
+static uint32_t g_stop_at = LOOP_NO_STOP; /* op 16: the cycle frame where stop all fades out */
 static uint8_t  g_from;
 static uint8_t  g_took_back;
 static uint8_t  g_clear_arm;
@@ -144,6 +147,7 @@ COLD_TEXT void looper_init(void) {
     g_cycle = 0;
     g_cph = 0;
     g_restart = g_from = g_took_back = g_clear_arm = g_defer = 0;
+    g_stop_at = LOOP_NO_STOP;
     g_last_press = 0;
     g_stut_buf = NULL;
     g_stut_wr = g_stut_start = g_stut_pos = 0u;
@@ -524,6 +528,7 @@ static void finish_rec(int i, uint32_t length) {
 
 COLD_TEXT static void stop_all(void);
 COLD_TEXT static void restart_all(void);
+COLD_TEXT static void stop_at_end_reached(void);
 COLD_TEXT static void set_mode(int i, int which, uint8_t b);
 COLD_TEXT static void stop_one(int i);
 
@@ -607,11 +612,13 @@ COLD_TEXT static void clear_loop(int i) {
     }
     g_used = top;
     reclaim_if_all_empty();
+    if (!g_cycle) g_stop_at = LOOP_NO_STOP; /* no cycle left to end */
 }
 
 static void clear_selected(void) { clear_loop((int)g_sel); }
 
 COLD_TEXT static void stop_all(void) {
+    g_stop_at = LOOP_NO_STOP;
     for (int i = 0; i < LOOP_N; i++) {
         g_loop[i].was_on = (g_loop[i].state == LOOP_PLAY) ? 1u : 0u;
         if (g_loop[i].state == LOOP_PLAY || g_loop[i].state == LOOP_MUTE) {
@@ -789,6 +796,23 @@ void looper_stomp_to_tuner(void) {
     g_took_back = 0;
 }
 
+/* The cycle reached the stop point (looper_sample). The cycle can have ended meanwhile (every loop
+ * cleared): then only the request goes. */
+COLD_TEXT static void stop_at_end_reached(void) {
+    if (g_cycle && any_audio()) stop_all();
+    else g_stop_at = LOOP_NO_STOP;
+}
+
+/* Stop all at the end of the cycle (op 16): b = 0 cancel, 1 set, 2 flip. With no cycle, or nothing
+ * playing, they stop now. */
+COLD_TEXT static void stop_at_cycle_end(uint8_t b) {
+    uint8_t v = (b >= 2u) ? (uint8_t)(g_stop_at == LOOP_NO_STOP) : (uint8_t)(b != 0u);
+    if (v && (!g_cycle || !any_playing())) { stop_all(); return; }
+    g_stop_at = !v ? LOOP_NO_STOP : (g_cycle > 2u * LOOP_END_FADE) ? g_cycle - LOOP_END_FADE : 0u;
+}
+
+int looper_stop_pending(void) { return g_stop_at != LOOP_NO_STOP; }
+
 COLD_TEXT void looper_cmd(uint8_t op, uint8_t a, uint8_t b, uint32_t now) {
     if (!g_ready && op != 6u) return;
     switch (op) {
@@ -804,6 +828,7 @@ COLD_TEXT void looper_cmd(uint8_t op, uint8_t a, uint8_t b, uint32_t now) {
     case 10: clear_one((int)a); break;
     case 11: case 12: case 13: set_tone_cmd(a <= SEL_ALL ? (int)a : (int)g_sel, (int)op - 11, b); break;
     case 14: case 15: set_mode(a <= SEL_ALL ? (int)a : (int)g_sel, (int)op - 14, b); break;
+    case 16: stop_at_cycle_end(b); break;
     default: break;
     }
 }
@@ -942,6 +967,7 @@ static inline uint32_t head_read(const loop_t *L, uint32_t pos, uint8_t sub, uin
 void looper_sample(float *l, float *r) {
     if (!g_ready || !l || !r) return;
     if (g_cycle && ++g_cph >= g_cycle) g_cph = 0;
+    if (g_cph == g_stop_at) stop_at_end_reached();
     float in_l = *l, in_r = *r;
     float add_l = 0.0f, add_r = 0.0f;
     for (int i = 0; i < LOOP_N; i++) {

@@ -31,10 +31,13 @@ void looper_stomp_to_tuner(void);
  *  4 stop all, 5 level (a = loop, b = 0..127), 6 state request, 7 stop loop a,
  *  8 input level (a = loop, b = 0..127), 9 tap loop a (select it + a stomp tap), 10 clear loop a,
  *  11 / 12 / 13 bass / mid / treble of loop a (b = 0..127, 64 = flat, -12..+12 dB; v1.3.41),
- *  14 reverse, 15 half speed of loop a (b = 0 off, 1 on, 2 flip; v1.3.46).
+ *  14 reverse, 15 half speed of loop a (b = 0 off, 1 on, 2 flip; v1.3.46),
+ *  16 stop all at the end of the cycle (b = 0 cancel, 1 set, 2 flip; now if there is no cycle).
  * Loop a: 0..2, 3 = all loops (ALT's fourth stop: a tap stops / starts them all, a hold clears
  * them all, the knobs turn them all together), > 3 = the selected loop. */
 COLD_TEXT void looper_cmd(uint8_t op, uint8_t a, uint8_t b, uint32_t now);
+/* 1 while a stop all waits for the end of the cycle (op 16). */
+int  looper_stop_pending(void);
 /* 1 while loop i records or plays; i = 3: any loop (controller lights). */
 int  looper_loop_on(int i);
 /* Playback modes (v1.3.46), ops 14 / 15 (b = 0 off, 1 on, 2 flip): which 0 = reverse, 1 = half

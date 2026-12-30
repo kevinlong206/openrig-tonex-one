@@ -18,6 +18,10 @@ returns the pedal to the firmware installed on it, and clears the NAM and IR upl
   impulses, uploaded over SysEx `0x0F` (`fw/ir_reverb_upload.py`, the editor's
   **Reverb > Extended > IR Reverb (Convolution) > Load reverb WAV...**). Ten favorites are kept in
   SDRAM for `ALT + MODEL`. Parameters: Pre-delay, Tone, Level, Mix. New presets use it at Mix 24.
+- **Looper: stop at the end of the cycle.** In Looper mode, `A+B` stops all loops when the
+  cycle (loop 1's length) ends: they fade out over its last 10 ms, so they are silent on the
+  downbeat. The display shows `END STOP`; `A+B` again cancels (`STOP OFF`). `B+C` still stops at
+  once, and the next tap restarts every loop from the top. SysEx: looper op 16.
 - **USB input 3 (dry DI).** In 24-bit High-Speed USB mode the pedal records stereo wet on inputs 1/2
   and the raw guitar (before input trim, amp and effects) on input 3. The desktop DI looper uses it.
 - **Editor.** `cargo build -p tonex-one-software --features custom-pedal-ram` makes Step 1 RAM-boot

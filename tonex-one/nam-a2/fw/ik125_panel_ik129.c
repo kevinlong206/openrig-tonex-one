@@ -1093,7 +1093,14 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
             if (tuner_state()->active) {
                 set_tuner_on(0);
             } else if (chord_ab) {
-                if (st->stomp_mode != 3u) step_bank(-1);
+                if (st->stomp_mode != 3u) {
+                    step_bank(-1);
+                } else { /* Looper: stop all at the end of the cycle; again = cancel */
+                    int was = looper_stop_pending();
+                    looper_cmd(16u, 0u, 2u, tick_count);
+                    if (g_host.send_looper_state) g_host.send_looper_state();
+                    set_overlay(looper_stop_pending() ? "END STOP" : was ? "STOP OFF" : "STOP ALL", 120u);
+                }
             } else if (st->stomp_mode == 3u) {
                 looper_cmd(4u, 0u, 0u, tick_count);
                 if (g_host.send_looper_state) g_host.send_looper_state();

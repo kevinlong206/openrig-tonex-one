@@ -394,6 +394,7 @@ F0 7D 4E 32 42 <in dB7> <out dB7> [private bytes] F7
 | 11 / 12 / 13 | Loop bass / mid / treble | loop | 0–127, 64 flat (±12 dB) |
 | 14 | Reverse | loop | 0 off, 1 on, 2 flip |
 | 15 | Half speed | loop | 0 off, 1 on, 2 flip |
+| 16 | Stop all at the end of the cycle (fading out over its last 10 ms); with no cycle or nothing playing, stop now. Custom full-size pedal builds | | 0 cancel, 1 on, 2 flip |
 
 ```
 F0 7D 4E 32 5C <selected 0..3> <memory used %> <restart>

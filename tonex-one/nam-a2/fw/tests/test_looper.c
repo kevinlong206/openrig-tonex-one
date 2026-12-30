@@ -730,6 +730,45 @@ static void all_loops_modes_skip_empty_loops(void) {
     CHECK(looper_mode_on(SEL_ALL, 0) == 2);
 }
 
+static void stop_at_cycle_end_waits_for_the_top(void) {
+    reset();
+    tap_stomp(); run_frames(48000u); tap_stomp();          /* loop 1 = 1 s cycle, playing */
+    looper_select(1u);
+    tap_stomp(); run_frames(96000u); tap_stomp();          /* loop 2 = 2 cycles, playing */
+    CHECK(g_loop[0].state == LOOP_PLAY && g_loop[1].state == LOOP_PLAY);
+    run_frames(10000u);
+    uint32_t to_top = g_cycle - 1u - g_cph;                /* frames left before the cycle's top */
+    looper_cmd(16u, 0u, 1u, g_tick);
+    CHECK(looper_stop_pending());
+    run_frames(to_top - LOOP_END_FADE);
+    CHECK(g_loop[0].state == LOOP_PLAY && g_loop[1].state == LOOP_PLAY);
+    run_frames(1u);                                        /* the fade starts 10 ms before the top */
+    CHECK(g_loop[0].state == LOOP_MUTE && g_loop[1].state == LOOP_MUTE);
+    CHECK(!looper_stop_pending() && g_restart);
+    run_frames(LOOP_END_FADE);                             /* silent by the top */
+    CHECK(g_cph == 0u && g_loop[0].gain < 0.01f && g_loop[1].gain < 0.01f);
+    tap_stomp();                                           /* next tap: both from the top */
+    CHECK(g_loop[0].state == LOOP_PLAY && g_loop[1].state == LOOP_PLAY);
+
+    looper_cmd(16u, 0u, 2u, g_tick);                       /* flip on, flip off: keeps playing */
+    looper_cmd(16u, 0u, 2u, g_tick);
+    CHECK(!looper_stop_pending());
+    run_frames(2u * 48000u);
+    CHECK(g_loop[0].state == LOOP_PLAY && g_loop[1].state == LOOP_PLAY);
+
+    looper_cmd(16u, 0u, 1u, g_tick);                       /* every loop cleared meanwhile */
+    looper_cmd(10u, 3u, 0u, g_tick);
+    run_frames(1u);
+    CHECK(!looper_stop_pending() && !g_restart);
+    looper_select(0u);
+    tap_stomp();                                           /* a new take, not a restart */
+    CHECK(g_loop[0].state == LOOP_REC);
+
+    reset();                                               /* no cycle yet: stops now */
+    looper_cmd(16u, 0u, 1u, g_tick);
+    CHECK(!looper_stop_pending());
+}
+
 int main(void) {
     struct { const char *name; void (*fn)(void); } tests[] = {
         { "alt_out_of_recording_first_loop_closes_it", alt_out_of_recording_first_loop_closes_it },
@@ -765,6 +804,7 @@ int main(void) {
         { "modes_set_while_recording_line_up", modes_set_while_recording_line_up },
         { "a_new_take_starts_from_scratch", a_new_take_starts_from_scratch },
         { "all_loops_modes_skip_empty_loops", all_loops_modes_skip_empty_loops },
+        { "stop_at_cycle_end_waits_for_the_top", stop_at_cycle_end_waits_for_the_top },
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
