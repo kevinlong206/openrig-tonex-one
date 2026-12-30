@@ -578,7 +578,7 @@ CR_TEXT static void cr_dc_inval(const void *p, size_t n) {
 /* Writes the D-cache's dirty lines of n fp16 values at p back to SDRAM, at every chunk (stride cst)
  * of a chunk-major spectrum: DMA reads SDRAM, not the CPU's write-back cache. */
 CR_TEXT static void cr_dc_clean_slot(const cr_lvl_t *L, const cr_h *p, uint32_t n, uint32_t cst) {
-#if CR_DMA_ON
+#if CR_DMA_ON && defined(__arm__)
     if (!L->dma) return;
     __asm__ volatile("dsb" ::: "memory");
     for (uint32_t c = 0u; c < L->bins; c += CR_KC, p += cst) {

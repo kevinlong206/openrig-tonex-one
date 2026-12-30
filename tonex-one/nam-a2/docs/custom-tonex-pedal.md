@@ -86,3 +86,7 @@ PROFILE (`0x0F 07`) gives each level's per-phase cycles and the DMA state (see
 Known limits: the multiply-accumulate is now limited by the FPU (about 40 cycles per bin and
 partition, mostly fp16 conversions); the FFTs take about 18% of the core. DTCM stack headroom is
 22.9 KB (minimum 12 KB).
+
+SDRAM: the reverb takes 11.5 MiB (engine 4.2 MiB, 10-favorite bank 7.3 MiB; 6.5 MiB at 24 kHz) before
+the looper claims the rest. Measured on the pedal, the looper pool is 3,817,608 stereo frames: about
+79.5 s at 48 kHz, shared by the three loops (about 27 s more with the 24 kHz engine).
