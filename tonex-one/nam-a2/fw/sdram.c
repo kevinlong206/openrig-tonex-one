@@ -37,6 +37,8 @@
 static int g_ok;
 static int g_cold;
 int g_ext_itcm;
+int g_ext_ocram;
+static uint8_t *g_ocram_bump;
 static uint8_t *g_bump;
 static uint8_t *g_bump_end;
 
@@ -243,6 +245,25 @@ COLD_TEXT static int ext_itcm_load(const volatile uint32_t *src, uint32_t src_wo
     return 1;
 }
 
+/* Copies .ext_ocram (after .ext_itcm in the blob) over the start of the OCRAM2 staging area. In a
+ * RAM boot that area holds the blob itself: the destination ends far below the source, and the
+ * SDRAM and ITCM parts were copied out first. */
+COLD_TEXT static int ext_ocram_load(const volatile uint32_t *src, uint32_t src_words) {
+    uint32_t words = (uint32_t)(&__ext_ocram_end - &__ext_ocram_start);
+    uint32_t off   = (uint32_t)(&__ext_ocram_lma - &__cold_lma);
+    volatile uint32_t *dst = &__ext_ocram_start;
+    if (words == 0u || off + words > src_words || (uintptr_t)&__ext_ocram_end > EXT_OCRAM_END) return 0;
+    const volatile uint32_t *from = src + off;
+    if (from[0] != EXT_OCRAM_MAGIC || (uintptr_t)(dst + words) > (uintptr_t)from) return 0;
+    for (uint32_t i = 0; i < words; i++) dst[i] = from[i];
+    __asm__ volatile("dsb\nisb" ::: "memory");
+    for (uint32_t i = 0; i < words; i++) {
+        if (dst[i] != from[i]) return 0;
+    }
+    g_ocram_bump = (uint8_t *)&__ext_ocram_end;
+    return 1;
+}
+
 static int take_preload_flag(void) {
     volatile uint32_t *flag = (volatile uint32_t *)COLD_PRELOAD_FLAG_ADDR;
     if (*flag != COLD_MAGIC) return 0;
@@ -285,6 +306,8 @@ int sdram_init(void) {
     g_ok = 0;
     g_cold = 0;
     g_ext_itcm = 0;
+    g_ext_ocram = 0;
+    g_ocram_bump = 0;
     g_bump = 0;
     g_bump_end = 0;
 
@@ -322,6 +345,11 @@ int sdram_init(void) {
                     cold_arm_mpu();
                     g_cold = 1;
                     g_ext_itcm = ext_itcm_load(src, src_words);
+                    g_ext_ocram = ext_ocram_load(src, src_words);
+#ifdef TONEX_PEDAL_IK129
+                    /* Cold callers assume the OCRAM2 code (IR Reverb) is there too. */
+                    if (!g_ext_ocram) g_cold = 0;
+#endif
                     SCB_CACHE_ICIALLU = 0;
                     __asm__ volatile("dsb\nisb" ::: "memory");
                 }
@@ -355,6 +383,15 @@ int sdram_ok(void) {
 
 int cold_code_ready(void) {
     return g_cold;
+}
+
+void *ocram_alloc(size_t bytes) {
+    if (!g_ext_ocram || !g_ocram_bump) return NULL;
+    size_t a = ((size_t)bytes + 31u) & ~(size_t)31u;
+    if ((size_t)(EXT_OCRAM_END - (uintptr_t)g_ocram_bump) < a) return NULL;
+    void *p = g_ocram_bump;
+    g_ocram_bump += a;
+    return p;
 }
 
 void *sdram_alloc(size_t bytes) {

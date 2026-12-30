@@ -183,6 +183,12 @@ with `0x0F 05 <channels> <frames 3x7 LE> <count+1> <8 ASCII display bytes>`,
 then use the normal DATA and COMMIT commands and wait for READY. `0x0F 06 <number>`
 recalls a favorite, as does ALT + MODEL. The bank is volatile and shared by presets.
 
+`0x0F 07` (PROFILE) replies with 83 bytes, `F0 7D 4E 32 3E 07 01`, then 25 3x7-bit values:
+for each level 0..4 the cycles / 16 of its last finished job's FWD, POST, CMAC, INV and OLA phases.
+When level 0 is unused (the full-size pedal's build), its row reports the CMAC DMA instead: levels with
+DMA on (bit 2 + level), last-level chunk loads, waits for a load, `DMA_ES` (each / 16), and the longest
+load seen in cycles / 16. It is a development aid; the values can change between builds.
+
 A controller with a newer `proto_minor` than the pedal's uses only what the pedal's minor version
 supports. A different `proto_major` means incompatible: show "update the pedal / controller" and
 send nothing else.

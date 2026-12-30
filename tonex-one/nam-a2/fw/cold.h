@@ -78,6 +78,22 @@ extern uint32_t __ext_itcm_lma;
 extern int g_ext_itcm;
 static inline int ext_itcm_ready(void) { return g_ext_itcm; }
 
+/* Hot code carried in the cold blob after .ext_itcm and copied into OCRAM2 (the boot-only cold
+ * staging area) by sdram_init. Code marked OCRAM_TEXT runs only once ext_ocram_ready(). Only the
+ * TONEX Pedal places code there; elsewhere it stays in the SDRAM window. */
+#define EXT_OCRAM_MAGIC 0x4D41524Fu /* "ORAM" little-endian, the first word of .ext_ocram */
+#define EXT_OCRAM_END   0x2027C000u /* the preload flag and the ROM stack sit above */
+#if defined(__arm__) && defined(TONEX_PEDAL_IK129)
+#define OCRAM_TEXT __attribute__((section(".extocram"), noinline, long_call))
+#else
+#define OCRAM_TEXT COLD_TEXT
+#endif
+extern uint32_t __ext_ocram_start;
+extern uint32_t __ext_ocram_end;
+extern uint32_t __ext_ocram_lma;
+extern int g_ext_ocram;
+static inline int ext_ocram_ready(void) { return g_ext_ocram; }
+
 /* Returns the PC inside the cold window. Proves the fetch came from SDRAM. */
 uint32_t cold_ping_token(void);
 

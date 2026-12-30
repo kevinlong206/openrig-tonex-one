@@ -22,6 +22,8 @@ void  *sdram_alloc(size_t n) {
     return p;
 }
 
+void  *ocram_alloc(size_t n) { return sdram_alloc(n); }
+
 #include "../conv_rev.c"
 
 static int g_fail = 0;
@@ -60,7 +62,7 @@ static double run_case(const float *ir_l, const float *ir_r, uint32_t len, uint8
     enum { LPT = 255 };
     float lp[LPT], sum = 0.0f;
     for (int j = 0; j < LPT; j++) {
-        double t = j - (LPT - 1) / 2.0, fc = (CR_D == 2u ? 8000.0 : 4000.0) / 48000.0;
+        double t = j - (LPT - 1) / 2.0, fc = (CR_D == 1u ? 20000.0 : CR_D == 2u ? 8000.0 : 4000.0) / 48000.0;
         double sn = (t == 0.0) ? 2.0 * fc : sin(2.0 * M_PI * fc * t) / (M_PI * t);
         double win = 0.42 - 0.5 * cos(2.0 * M_PI * j / (LPT - 1)) + 0.08 * cos(4.0 * M_PI * j / (LPT - 1));
         lp[j] = (float)(sn * win);
@@ -94,7 +96,7 @@ static double run_case(const float *ir_l, const float *ir_r, uint32_t len, uint8
     }
     uint32_t pd = ((uint32_t)pd_cc * CR_PD_MAX) / 127u;
     pd = CR_D * (pd > CR_WET_DELAY ? pd : CR_WET_DELAY); /* 48 kHz samples: the wet delay is the minimum */
-    const uint32_t lat = CR_T - 1u + CR_D * CR_IRQ;                 /* filters + the IR's delay */
+    const uint32_t lat = CR_LAT;                                    /* filters + the IR's delay */
     double g = db_to_lin_approx(0.0f), err = 0.0, peak = 0.0;
     for (uint32_t i = 0u; i < n; i++) {
         double el = 0.0, er = 0.0;

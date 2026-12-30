@@ -183,8 +183,9 @@ def ik129_sources():
         if src_name == "dsp.c":
             flags = [*flags, "-DOPTIMIZE_COLD_FOR_SIZE"]
         if src_name == "conv_rev.c":
-            # The wet path starts 16 ms late instead of running the zero-latency partitions.
-            flags = [*flags, f"-DCR_D={os.environ.get('CONV_REV_D') or '2'}", "-DCR_FIRST=2"]
+            # Full 48 kHz engine (CONV_REV_D=2 builds the 24 kHz one). The wet path starts 16 ms late
+            # instead of running the zero-latency partitions.
+            flags = [*flags, f"-DCR_D={os.environ.get('CONV_REV_D') or '1'}", "-DCR_FIRST=2"]
         out.append((src_name, src_path, list(ik_defs) + list(flags)))
     out.append((
         "ik125_panel_ik129.c",
@@ -378,7 +379,11 @@ def verify_build_layout(elf_path: str, bin_path: str, cold_path: str, map_path: 
         raise SystemExit(f"ERROR: .usbdma end 0x{usbdma_end:08X} > 0x{USBDMA_MAX:08X}")
 
     cold_len = os.path.getsize(cold_path)
-    cold_elf = secs[".text.cold"]["size"] + secs[".ext_itcm"]["size"]
+    ext_ocram = secs.get(".ext_ocram", {"size": 0})["size"]
+    cold_elf = secs[".text.cold"]["size"] + secs[".ext_itcm"]["size"] + ext_ocram
+    print(f"OCRAM2 code (.ext_ocram): {ext_ocram} / {EXT_OCRAM_MAX} bytes (the rest is ocram_alloc buffers)")
+    if ext_ocram > EXT_OCRAM_MAX:
+        raise SystemExit(f"ERROR: .ext_ocram {ext_ocram} B > {EXT_OCRAM_MAX} B")
     staging_max = cold_staging_max(COLD_STAGING_ADDR)
     print(f"Cold blob: {cold_len} / {staging_max} bytes ({staging_max - cold_len} below RAM-boot staging limit; "
           f"ELF sections={cold_elf} B)")
@@ -435,8 +440,10 @@ def build(sources=SOURCES, name="tonex_nam_a2"):
     # Drop .text.cold from the OCRAM image. Its VMA is SDRAM and its LMA is a
     # dummy region, so a whole-ELF objcopy would be huge. The boot path parks
     # tonex_nam_a2.cold.bin in OCRAM; the firmware copies it after SEMC init.
-    run([OBJCOPY, "-O", "binary", "--remove-section=.text.cold", "--remove-section=.ext_itcm", elf, bin_path])
-    run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", "--only-section=.ext_itcm", elf, cold_path])
+    run([OBJCOPY, "-O", "binary", "--remove-section=.text.cold", "--remove-section=.ext_itcm",
+         "--remove-section=.ext_ocram", elf, bin_path])
+    run([OBJCOPY, "-O", "binary", "--only-section=.text.cold", "--only-section=.ext_itcm",
+         "--only-section=.ext_ocram", elf, cold_path])
     run([SIZE, "-A", elf])
     cold_len = os.path.getsize(cold_path)
     staging_max = cold_staging_max(COLD_STAGING_ADDR)
@@ -485,6 +492,7 @@ USBDMA_MAX      = 0x20248000
 # Do not run the stock DCD here: it rewrites PLL_USB1, PFD_480 and CBCDR's AHB divider.
 COLD_STAGING_ADDR = 0x20248000  # shared ToneX One & ik129 boot-only staging (v1.4.0)
 COLD_PRELOAD_FLAG_ADDR = 0x2027C020
+EXT_OCRAM_MAX = 0x10000  # .ext_ocram code at 0x20248000 (fw/cold.h EXT_OCRAM_END bounds code + buffers)
 COLD_FLASH_MAX = 0x40000  # the cold blob's flash slot (cold.h, 256 KB in v1.4.0)
 
 

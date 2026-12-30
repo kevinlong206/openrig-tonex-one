@@ -6,10 +6,12 @@
  * FFT / multiply-accumulate / inverse-FFT work is spread evenly over the blocks of that window, so
  * no block carries a long FFT. Mono input (L+R)/2, stereo IR (a mono IR plays on both sides).
  *
- * The convolution runs at 24 kHz (input decimated by 2, wet output interpolated back; flat to 9.3 kHz,
- * -6 dB at 10.5 kHz); the wet path is 2 ms late. Build with -DCR_D=3 for 16 kHz (flat to 5.5 kHz,
- * about two thirds of the work). Levels 2..4 run in the main loop's idle time (conv_rev_bg_step).
- * IRs arrive at 48 kHz and are decimated on the pedal. Built with -DCR_FIRST=2 (the TONEX Pedal), levels 0
+ * By default the convolution runs at 24 kHz (input decimated by 2, wet output interpolated back; flat
+ * to 9.3 kHz, -6 dB at 10.5 kHz); the wet path is 2 ms late. Build with -DCR_D=3 for 16 kHz (flat to
+ * 5.5 kHz, about two thirds of the work) or -DCR_D=1 for the full 48 kHz band (the TONEX Pedal: its code
+ * and FFT buffers run from OCRAM2 and eDMA feeds the multiply-accumulate). Levels 2..4 run in the main
+ * loop's idle time (conv_rev_bg_step). IRs arrive at 48 kHz and are decimated on the pedal when CR_D > 1.
+ * Built with -DCR_FIRST=2 (the TONEX Pedal), levels 0
  * and 1 are skipped and the wet path starts 16 ms late, which also becomes the minimum pre-delay: those
  * small per-block partitions cost more than the whole tail. A tail job that idle time can't finish in
  * time is caught up by the audio blocks, from its last measured cost.
@@ -76,6 +78,10 @@ typedef struct {
     uint32_t assist;    /* audio blocks that helped a background job near its deadline */
     uint32_t bg_max;    /* longest background slice, cycles (last 1024 blocks) */
     uint32_t job_est[3]; /* levels 2..4: cycles per tail job (last completed, grown after a drop) */
+    uint32_t phase_cyc[5][5]; /* per level: cycles of the last finished job's FWD, POST, CMAC, INV, OLA.
+                               * With level 0 unused (CR_FIRST > 0), row 0 is the DMA state instead:
+                               * levels with DMA on (bit 6 + l), last-level loads, waits, DMA_ES, longest
+                               * load seen (each x16 but the longest load) */
 } conv_rev_status_t;
 void conv_rev_get_status(conv_rev_status_t *s);
 

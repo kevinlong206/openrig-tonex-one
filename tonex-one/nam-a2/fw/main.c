@@ -3026,6 +3026,14 @@ COLD_TEXT static void ir_reverb_sysex(const uint8_t *p, int plen) {
     if (!reply) return;
     conv_rev_status_t st;
     conv_rev_get_status(&st);
+    if (sub == 7u) { /* PROFILE: per level 0..4, the last job's FWD, POST, CMAC, INV, OLA cycles / 16 */
+        uint8_t m[83] = { 0xF0, 0x7D, 0x4E, 0x32, 0x3E, sub, 1u };
+        for (int l = 0; l < 5; l++)
+            for (int ph = 0; ph < 5; ph++) ir_put_u21(&m[7 + 3 * (5 * l + ph)], st.phase_cyc[l][ph] >> 4);
+        m[82] = 0xF7;
+        usb_midi_send_sysex(m, sizeof(m));
+        return;
+    }
     uint8_t m[79] = { 0xF0, 0x7D, 0x4E, 0x32, 0x3E, sub, ok, st.state & 0x7Fu, st.channels & 0x7Fu };
     ir_put_u21(&m[9], st.len);
     ir_put_u21(&m[12], st.received);

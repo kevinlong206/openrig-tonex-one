@@ -35,30 +35,52 @@ dependencies and are not committed.
 
 ## IR Reverb engine status
 
-The engine is non-uniformly partitioned convolution (five levels, partitions doubling by 4x).
-Levels 2-4 (the tail) run in the main loop's idle time between audio blocks; the audio block
-catches up a tail job from its last measured cost when idle time falls behind. All spectra and
-code live in SDRAM.
+The engine is non-uniformly partitioned convolution (five levels, partitions growing by 4x). On the
+pedal it runs at the full 48 kHz with stereo impulses up to 4 s. Levels 2-4 (the tail) run in the
+main loop's idle time between audio blocks; the audio block catches up a tail job from its last
+measured cost when idle time falls behind.
 
 Current settings on the pedal (`build_and_boot.py`, `ik129_sources`):
 
 | Setting | Value | Effect |
 |---|---|---|
-| `CR_D=2` | 24 kHz engine | Wet path flat to 9.3 kHz, -6 dB at 10.5 kHz |
+| `CR_D=1` | 48 kHz engine | Full band, no resampling filters (`CONV_REV_D=2` builds the 24 kHz engine) |
 | `CR_FIRST=2` | Levels 0-1 skipped | Wet starts 16 ms after the dry signal (minimum pre-delay) |
 
-Measured on the pedal with one NAM capture, Mix 24, 12-frame blocks:
+What makes 48 kHz fit (the first attempt overloaded at 85-115% CPU and dropped every level-4 job):
 
-| Case | Dropped tail jobs | Underruns | CPU avg |
+- **Code and FFT buffers in OCRAM2.** After `sdram_init` copies the cold blob out, its 208 KB
+  staging area (`0x20248000`-`0x2027BFFF`) is free. The engine's code (`.ext_ocram`, `OCRAM_TEXT`)
+  is copied there from the cold blob, and `ocram_alloc` hands out the rest for each level's FFT work
+  buffer (8, 32 and 128 KB). Spectra, rings and twiddles stay in SDRAM.
+- **No bit-reversed SDRAM gathers.** The forward FFT copies its input in order and bit-reverses it
+  in place in OCRAM2; the multiply-accumulate writes the inverse FFT's input in natural order.
+- **Chunk-major spectra.** X (input) and H (impulse) spectra are stored 16 bins at a time for every
+  partition, so a chunk's data is contiguous. The sums for four partitions stay in registers.
+- **eDMA for the multiply-accumulate.** Channels 5-10 (two per tail level) copy the next chunk from
+  SDRAM while the CPU sums the current one: level 4 into DTCM (12 KB), levels 2-3 into OCRAM2.
+  Loads are chains of 64-byte minor loops at the lowest channel priorities, and the codec's SAI
+  channels are raised above them (`codec_ik129.c`), so audio DMA is never held up. A load that
+  never completes turns DMA off for that level and the CPU path takes over.
+
+Measured on the pedal with one NAM capture, Mix 24, 12-frame blocks (48 kHz stereo):
+
+| Case | Dropped tail jobs | Underruns | CPU avg (audio block) |
 |---|---|---|---|
-| Before (zero latency, 3 s impulse) | ~7/s | 0 | 57% |
-| 3-4 s impulses, 10 s each | 0 | 0 | 42-45% |
-| 4 s impulse, 60 s | 0 | 0 | 48% |
-| Switching all 10 favorites every 2.5 s | 0 | 0 | 42% |
+| All 10 favorites (0.6-4 s), 4 s each | 0 | 0 | 36-39% |
+| 4 s impulse, 60 s | 0 | 0 | 45% (max 76%) |
+| Switching all 10 favorites every 2.5 s, 40 s | 0 | 0 | 38% |
+
+Per-job cost with a 4 s impulse (cycles): level 2 ~0.45 M every 8 ms, level 3 ~2.0 M every 32 ms,
+level 4 ~15 M every 128 ms. In total the reverb takes about 39% of the 600 MHz core in idle time,
+on top of the audio block's share. Heavier presets leave less idle time; a tail job that still
+misses its deadline is dropped (counted in IR STATUS) rather than stalling audio.
 
 IR STATUS (`0x0F 03`) replies are 79 bytes: dropped tail jobs at offset 54, audio blocks started
-late at 63, favorites at 66-68 and each tail level's cycles per job / 256 at 69, 72 and 75
-(see `docs/sysex-protocol.md`).
+late at 63, favorites at 66-68 and each tail level's cycles per job / 256 at 69, 72 and 75.
+PROFILE (`0x0F 07`) gives each level's per-phase cycles and the DMA state (see
+`docs/sysex-protocol.md`).
 
-Known limit: at 24 kHz the reverb rolls off above ~9 kHz. A 4 s tail job on level 4 costs about
-20 M cycles every 128 ms; most of that is waiting on SDRAM.
+Known limits: the multiply-accumulate is now limited by the FPU (about 40 cycles per bin and
+partition, mostly fp16 conversions); the FFTs take about 18% of the core. DTCM stack headroom is
+22.9 KB (minimum 12 KB).

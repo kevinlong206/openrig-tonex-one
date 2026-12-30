@@ -1,15 +1,21 @@
-/* IR Reverb: non-uniform partitioned convolution (conv_rev.h), run at 48 kHz / CR_D: the mono input is
- * decimated and the stereo wet output interpolated back (63-tap linear-phase FIR), which cuts the
- * convolution work by about CR_D. CR_D 2 (24 kHz): flat to 9.3 kHz, -6 dB at 10.5 kHz; the wet path is
- * 94 samples (2 ms) late: 62 for the two filters, 32 because the decimated IR starts 16 samples late to
- * keep the band-limited IR's pre-ringing. CR_D 3 (16 kHz): flat to 5.5 kHz, -6 dB at 7 kHz, 95 samples.
- * Code runs from SDRAM (COLD_TEXT) and every buffer lives in SDRAM, where a cache-line miss costs ~100
- * CPU cycles, so the layout is built around memory traffic rather than arithmetic:
- *   - forward FFTs of the real input run at half size (two-for-one split, cr_post);
- *   - the bit-reversed load is fused into the FFT: the first CR_CHUNK_LG stages run chunk by chunk
- *     in cache, the remaining stages as full passes fused in pairs (radix 2^2);
+/* IR Reverb: non-uniform partitioned convolution (conv_rev.h), run at 48 kHz / CR_D. CR_D 1 (the TONEX
+ * Pedal's default): full rate, no resampling, the wet path has no filter delay. CR_D 2 / 3: the mono
+ * input is decimated and the stereo wet output interpolated back (63-tap linear-phase FIR), which cuts
+ * the convolution work by about CR_D. CR_D 2 (24 kHz): flat to 9.3 kHz, -6 dB at 10.5 kHz; the wet path
+ * is 94 samples (2 ms) late: 62 for the two filters, 32 because the decimated IR starts 16 samples late
+ * to keep the band-limited IR's pre-ringing. CR_D 3 (16 kHz): flat to 5.5 kHz, -6 dB at 7 kHz, 95 samples.
+ * Spectra live in SDRAM, where a cache-line miss costs ~100 CPU cycles, so the layout is built around
+ * memory traffic rather than arithmetic:
+ *   - on the TONEX Pedal the code (CR_TEXT) and the FFT work buffers run from OCRAM2 (cr_fast_alloc);
+ *   - forward FFTs of the real input run at half size (two-for-one split, cr_post); their input is
+ *     copied in order and bit-reversed in place (cr_perm), not gathered from SDRAM;
+ *   - the first CR_CHUNK_LG FFT stages run chunk by chunk in cache, the remaining stages as full
+ *     passes fused in pairs (radix 2^2);
  *   - twiddles are stored per stage, contiguous (tws[2^s - 1 + pos] = exp(-i pi pos / 2^s));
- *   - spectra (IR and input) are fp16, accumulators stay in cache across partitions per bin chunk;
+ *   - spectra (IR and input) are fp16 and chunk-major: CR_KC bins of every partition sit together, so
+ *     the multiply-accumulate reads two sequential streams; on the TONEX Pedal eDMA brings each chunk
+ *     into fast RAM while the CPU sums the last one (cr_dma_load);
+ *   - the sums go straight into the inverse FFT's buffer in natural order (cr_cmac_out);
  *   - the forward FFT's result goes straight into the input-spectrum ring (no copy). */
 #include "conv_rev.h"
 #include "dsp_math.h"
@@ -25,10 +31,28 @@
 
 typedef __fp16 cr_h;
 
+/* On the TONEX Pedal the engine runs from OCRAM2 (cold.h OCRAM_TEXT), and its smaller levels' work
+ * buffers live there too: between audio blocks the caches lose the engine, and refilling from
+ * OCRAM2 costs a fraction of an SDRAM miss. */
+#define CR_TEXT OCRAM_TEXT
+
+CR_TEXT static void *cr_fast_alloc(size_t n) {
+#ifdef TONEX_PEDAL_IK129
+    void *p = ocram_alloc(n);
+    if (p) return p;
+#endif
+    return sdram_alloc(n);
+}
+
 #ifndef CR_D
 #define CR_D   2u                          /* decimation: 2 (24 kHz engine) or 3 (16 kHz) */
 #endif
 #define CR_B   (DSP_BLOCK_SIZE / CR_D)     /* engine block, in engine samples */
+#if CR_D == 1 /* full rate: no resampling filters, the wet path has no filter delay */
+#define CR_IRQ 0u
+#define CR_MAXI CONV_REV_MAX_SAMPLES
+#define CR_LAT 0u
+#else
 #define CR_T   63u                         /* resampling FIR taps */
 #define CR_DH  128u                        /* 48 kHz input history (>= CR_T + DSP_BLOCK_SIZE) */
 #define CR_UH  64u                         /* engine-rate wet history (>= CR_T / CR_D + CR_B) */
@@ -38,6 +62,7 @@ typedef __fp16 cr_h;
 #define CR_HEAD ((CR_T - 1u - CR_T / 2u + CR_D * CR_IRQ - CR_D) / (CR_D - 1u) + 1u)
 typedef char cr_blk_check[((CR_D == 2 || CR_D == 3) && DSP_BLOCK_SIZE % CR_D == 0 && CR_DH >= CR_T + DSP_BLOCK_SIZE && CR_D * CR_IRQ >= CR_T / 2u &&
                            CR_UH >= CR_T / CR_D + 1u + CR_B) ? 1 : -1];
+#define CR_LAT (CR_T - 1u + CR_D * CR_IRQ) /* 48 kHz samples the wet path trails by: filters + IR delay */
 
 /* Kaiser (beta 5) windowed sinc at 48 kHz, unity DC gain: 10.5 kHz for CR_D 2, 7 kHz for CR_D 3.
  * The ToneX One has less room in its boot image; its table travels with the cold engine. */
@@ -81,12 +106,18 @@ static const float k_cr_fir[CR_T] = {
      7.771350667e-04f,  3.957592258e-04f, -4.916889814e-05f
 #endif
 };
+#endif /* CR_D > 1 */
 
 /* At 12 frames only the first partition shrinks; keep the tail partitions as long as at 24
  * frames so the full IR still fits. Level l > 0 starts at twice its partition length. */
 #define CR_LEVELS 5u
 #define CR_LVL_SHIFT(l) (2u * (l) + (DSP_BLOCK_SIZE == 12 && (l) != 0u))
-#if (DSP_BLOCK_SIZE == 12 || DSP_BLOCK_SIZE == 24) && CR_D == 3
+#if CR_D == 1 && DSP_BLOCK_SIZE == 48
+#error "CR_D 1 needs a 12 or 24-frame block"
+#elif CR_D == 1
+#define CR_NMAX_LOG2 14u   /* last level: P = 6144, N = 16384 */
+#define CR_RING      32768u
+#elif (DSP_BLOCK_SIZE == 12 || DSP_BLOCK_SIZE == 24) && CR_D == 3
 #define CR_NMAX_LOG2 12u   /* last level: P = 2048, N = 4096 */
 #define CR_RING      16384u
 #elif DSP_BLOCK_SIZE == 48 && CR_D == 2
@@ -100,6 +131,15 @@ static const float k_cr_fir[CR_T] = {
 #define CR_MASK      (CR_RING - 1u)
 #define CR_PD_MAX    (12000u / CR_D) /* 250 ms */
 #define CR_FORCE     0xFFFFFFFFu
+#define CR_KC        16u    /* spectrum bins per chunk: X and H are stored chunk-major (cr_cmac_part) */
+#define CR_DMA_CH0   5u     /* eDMA channels 5..10: X and H for each background level (TONEX Pedal; the
+                             * lowest priorities: codec_ik129.c) */
+#if defined(TONEX_PEDAL_IK129) && !defined(CR_NO_DMA)
+#define CR_DMA_ON    1
+#else
+#define CR_DMA_ON    0
+#endif
+#define CR_DMA_WAIT  3000000u /* cycles before a DMA that never completes falls back to the CPU path */
 #define CR_CHUNK_LG  10u    /* FFT stages run per 1024-point (8 KB) chunk while it sits in cache */
 #define CR_SLICE     256u   /* work units between cycle-budget checks */
 #define CR_PARTS_MAX 32u
@@ -132,9 +172,11 @@ typedef char cr_ring_check[(CR_RING >= 2u * CR_PMAX + CR_PD_MAX && CR_RING >= 4u
 #define CR_W_POST  3u  /* one real-split bin pair */
 #define CR_W_MAC   2u  /* one bin of one partition */
 #define CR_W_OLA   1u  /* one output sample */
+#define CR_W_PERM  1u  /* one index of the in-place bit-reversal permutation */
+#define CR_W_COPY  1u  /* one complex point copied in order */
 
 enum { JP_IDLE = 0, JP_FWD, JP_POST, JP_CMAC, JP_INV, JP_OLA };
-enum { CR_FILL_REAL = 0, CR_FILL_ACC = 1 };
+enum { CR_FILL_REAL = 0, CR_FILL_NONE = 1 }; /* NONE: w already holds the bit-reversed input */
 
 typedef struct { uint32_t stage, chunk, pos; } cr_fft_t;
 
@@ -146,13 +188,22 @@ typedef struct {
 
 typedef struct {
     uint32_t P, N, lg, bins, S;  /* partition, FFT size, log2 N, N/2+1, output offset */
+    uint32_t lvl;                /* index in cr_t.L */
     uint32_t So;                 /* IR offset: S less the wet delay */
     uint32_t parts_max, parts;   /* allocated / used by the loaded IR */
-    uint32_t xs_h, hs_h;         /* X slot / H partition strides in fp16 values (cr_stride) */
+    uint32_t xs_h, hs_h;         /* X slot / H partition offsets inside a bin chunk, fp16 values */
+    uint32_t xc_h, hc_h;         /* X / H bin-chunk strides, fp16 values (chunk-major: cr_cmac_part) */
     cr_h    *H;                  /* [parts][bins][4]: IR spectra, L re, L im, R re, R im */
     cr_h    *X;                  /* [parts][bins][2]: input spectra (delay line) */
     float   *w;                  /* [N] complex work buffer */
-    float   *acc;                /* [bins][4] accumulators, as H */
+    float   *acc;                /* [CR_KC][4]: CMAC sums for the current bin chunk */
+    uint32_t cp;                 /* CMAC: partitions summed into acc so far */
+    cr_h    *dbuf[2];            /* DMA: a chunk's H (partitions 0..filled-1), then X (all slots) */
+    uint32_t dt0;                /* DMA: cycle count when the wait for the pending load began */
+    uint8_t  dma, db, dpend, dready; /* DMA on; buffer in use; a load is in flight; db is loaded */
+    uint8_t  blocked;            /* the job waits for a DMA load: cr_job_run returned without work */
+    uint32_t dloads, dblocks;    /* DMA chunk loads started / waits that gave up the slice */
+    uint32_t dlat;               /* DMA: longest load seen still in flight, cycles */
     uint32_t head, filled;       /* newest X slot; segments stored since the last resync */
     uint32_t cnt;                /* samples into the current segment */
     uint32_t quota;              /* work units per block */
@@ -161,6 +212,7 @@ typedef struct {
     uint32_t pos;
     uint32_t job_cyc, cyc_budget; /* cycles spent on this job; per-block budget from the last job */
     uint32_t est;                /* background levels: the last job's total cycles (grown after a drop) */
+    uint32_t ph_cyc[5], ph_pub[5]; /* cycles per job phase (JP_FWD..JP_OLA): running job, last finished */
     uint8_t  phase;              /* JP_* */
 } cr_lvl_t;
 
@@ -184,11 +236,15 @@ typedef struct {
     uint32_t len, received;      /* 48 kHz samples */
     uint32_t leni;               /* IR samples at the engine rate */
     uint32_t n48;                /* 48 kHz samples since the last resync */
+#if CR_D > 1
     float    dh[CR_DH];          /* decimator input history (mono, 48 kHz) */
     float    uh_l[CR_UH], uh_r[CR_UH]; /* interpolator input history (wet, engine rate, x CR_D) */
+#endif
     uint8_t  b_dec, b_dch;       /* IR decimation (before the spectra): running, channel */
     uint32_t b_di;
+#if CR_D > 1
     float    b_head[CR_HEAD];         /* the first outputs, written last (in-place decimation) */
+#endif
     float    lp_l, lp_r;
     uint8_t  b_lvl, b_ch, b_phase;
     uint32_t b_part, b_pos;
@@ -201,6 +257,12 @@ typedef struct {
 } cr_t;
 
 static cr_t *g_cr;
+#if CR_DMA_ON
+/* The last level's DMA chunk buffers (cr_dma_load) in DTCM: no cache to drop, single-cycle reads.
+ * Two of CR_KC bins of H and X for each of up to CR_PARTS_MAX partitions; the smaller levels' go to
+ * OCRAM2, which leaves the DTCM stack its headroom. */
+static uint8_t g_cr_dpool[2u * CR_KC * 12u * CR_PARTS_MAX] __attribute__((aligned(32)));
+#endif
 
 static inline uint32_t cr_rev(uint32_t i, uint32_t lg) {
 #if defined(__arm__)
@@ -239,6 +301,18 @@ static inline void cr_h2f(uint32_t v, float *lo, float *hi) {
 #endif
 }
 
+/* As cr_h2f, from memory: the word loads straight into an FPU register (no core-to-FPU move). */
+static inline void cr_ld2h(const uint32_t *p, float *lo, float *hi) {
+#if defined(__arm__)
+    float a, b;
+    __asm__("vldr %0, %2\n\tvcvtt.f32.f16 %1, %0\n\tvcvtb.f32.f16 %0, %0" : "=&t"(a), "=&t"(b) : "Uv"(*p));
+    *lo = a;
+    *hi = b;
+#else
+    cr_h2f(*p, lo, hi);
+#endif
+}
+
 /* Bit test: -ffast-math lets the compiler assume floats are finite. */
 static inline int cr_finite(float x) {
     union { float f; uint32_t u; } v;
@@ -247,7 +321,7 @@ static inline int cr_finite(float x) {
 }
 
 /* cos / sin of 2 pi k / NMAX for k < NMAX/2, by octant symmetry (|error| < 1e-7). */
-COLD_TEXT static void cr_sincos(uint32_t k, float *c, float *s) {
+CR_TEXT static void cr_sincos(uint32_t k, float *c, float *s) {
     const uint32_t q4 = CR_NMAX / 4u, q8 = CR_NMAX / 8u;
     uint32_t quad = k / q4, r = k % q4;
     uint32_t m = (r <= q8) ? r : q4 - r;
@@ -263,7 +337,7 @@ COLD_TEXT static void cr_sincos(uint32_t k, float *c, float *s) {
 }
 
 /* Radix-2 DIT butterflies [j0, j1) of stage s. */
-COLD_TEXT static void cr_bfly(const float *tws, float *w, uint32_t s, uint32_t j0, uint32_t j1, float sg) {
+CR_TEXT static void cr_bfly(const float *tws, float *w, uint32_t s, uint32_t j0, uint32_t j1, float sg) {
     const uint32_t h = 1u << s;
     const float *tw = tws + 2u * (h - 1u);
     for (uint32_t j = j0; j < j1; j++) {
@@ -282,7 +356,7 @@ COLD_TEXT static void cr_bfly(const float *tws, float *w, uint32_t s, uint32_t j
 }
 
 /* Stages s and s + 1 in one pass: groups [q0, q1) of 4 points (a, b, c, d) h = 2^s apart. */
-COLD_TEXT static void cr_bfly2(const float *tws, float *w, uint32_t s, uint32_t q0, uint32_t q1, float sg) {
+CR_TEXT static void cr_bfly2(const float *tws, float *w, uint32_t s, uint32_t q0, uint32_t q1, float sg) {
     const uint32_t h = 1u << s;
     const float *ta = tws + 2u * (h - 1u), *tb = tws + 2u * (2u * h - 1u);
     for (uint32_t q = q0; q < q1; q++) {
@@ -308,7 +382,7 @@ COLD_TEXT static void cr_bfly2(const float *tws, float *w, uint32_t s, uint32_t 
 }
 
 /* Stages s and s + 1 over one cached chunk of csz points, twiddles hoisted per position p. */
-COLD_TEXT static void cr_r4_chunk(const float *tws, float *w, uint32_t s, uint32_t csz, float sg) {
+CR_TEXT static void cr_r4_chunk(const float *tws, float *w, uint32_t s, uint32_t csz, float sg) {
     const uint32_t h = 1u << s, ng = csz / (4u * h);
     const float *ta = tws + 2u * (h - 1u), *tb = tws + 2u * (2u * h - 1u);
     for (uint32_t p = 0u; p < h; p++) {
@@ -335,7 +409,7 @@ COLD_TEXT static void cr_r4_chunk(const float *tws, float *w, uint32_t s, uint32
 }
 
 /* Writes w[i0..i1) (complex) in bit-reversed order from the job's source. */
-COLD_TEXT static void cr_fill(const cr_fill_t *fl, const float *acc, float *w, uint32_t lg, uint32_t i0, uint32_t i1) {
+CR_TEXT static void cr_fill(const cr_fill_t *fl, float *w, uint32_t lg, uint32_t i0, uint32_t i1) {
     if (fl->mode == CR_FILL_REAL) { /* z[n] = x[2n] + j x[2n+1] */
         const float *src = fl->src;
         for (uint32_t i = i0; i < i1; i++) {
@@ -344,37 +418,23 @@ COLD_TEXT static void cr_fill(const cr_fill_t *fl, const float *acc, float *w, u
             w[2u * i] = (j < fl->lim) ? src[(fl->start + j) & fl->mask] : 0.0f;
             w[2u * i + 1u] = (j + 1u < fl->lim) ? src[(fl->start + j + 1u) & fl->mask] : 0.0f;
         }
-    } else { /* Z = A_L + j A_R over all N bins: one inverse FFT gives L (real) and R (imaginary) */
-        const uint32_t n = 1u << lg;
-        for (uint32_t i = i0; i < i1; i++) {
-            uint32_t kp = cr_rev((i + CR_PF_AHEAD) & (n - 1u), lg);
-            CR_PF(&acc[4u * ((kp <= n / 2u) ? kp : n - kp)]);
-            uint32_t k = cr_rev(i, lg);
-            if (k <= n / 2u) {
-                const float *a = &acc[4u * k];
-                w[2u * i] = a[0] - a[3];
-                w[2u * i + 1u] = a[1] + a[2];
-            } else {
-                const float *a = &acc[4u * (n - k)];
-                w[2u * i] = a[0] + a[3];
-                w[2u * i + 1u] = a[2] - a[1];
-            }
-        }
     }
 }
 
 /* In-place FFT of 2^lg points, input filled from fl: the first CR_CHUNK_LG stages chunk by chunk
  * (fill + stages while the chunk is cached), then full passes fused in pairs. Returns 1 when done. */
-COLD_TEXT static int cr_fft_job(const float *tws, const float *acc, float *w, uint32_t lg, int inv,
+CR_TEXT static int cr_fft_job(const float *tws, float *w, uint32_t lg, int inv,
                                 const cr_fill_t *fl, cr_fft_t *f, uint32_t *left) {
     const uint32_t C = cr_min(CR_CHUNK_LG, lg), csz = 1u << C, nch = 1u << (lg - C);
     const float sg = inv ? -1.0f : 1.0f;
     while (f->chunk < nch) {
         if (*left == 0u) return 0;
         const uint32_t base = f->chunk << C;
-        if (f->stage == 0u) {
+        if (f->stage == 0u && fl->mode == CR_FILL_NONE) {
+            f->stage = 1u;
+        } else if (f->stage == 0u) {
             uint32_t n = cr_min(csz - f->pos, cr_max1(*left / CR_W_FILL));
-            cr_fill(fl, acc, w, lg, base + f->pos, base + f->pos + n);
+            cr_fill(fl, w, lg, base + f->pos, base + f->pos + n);
             f->pos += n;
             *left = cr_sub(*left, n * CR_W_FILL);
             if (f->pos == csz) { f->pos = 0u; f->stage = 1u; }
@@ -414,7 +474,7 @@ COLD_TEXT static int cr_fft_job(const float *tws, const float *acc, float *w, ui
     }
 }
 
-COLD_TEXT static uint32_t cr_fft_ops(uint32_t lg) {
+CR_TEXT static uint32_t cr_fft_ops(uint32_t lg) {
     const uint32_t C = cr_min(CR_CHUNK_LG, lg), n = 1u << lg;
     uint32_t ops = n * CR_W_FILL + (n / 4u) * (C / 2u) * CR_W_R4 + (C & 1u) * (n / 2u) * CR_W_BF;
     uint32_t rest = lg - C;
@@ -423,17 +483,18 @@ COLD_TEXT static uint32_t cr_fft_ops(uint32_t lg) {
 }
 
 /* Real-FFT split: w holds Z = FFT_M(x[2n] + j x[2n+1]) (M = 2^lgm); writes bins k and M - k of
- * X = FFT_2M(x) for k in [k0, k1), k <= M/2, as fp16 at dst[st * k]. */
-COLD_TEXT static void cr_post(const float *tws, const float *w, uint32_t lgm, cr_h *dst, uint32_t st,
-                              uint32_t k0, uint32_t k1) {
+ * X = FFT_2M(x) for k in [k0, k1), k <= M/2, as fp16 at dst[(k / CR_KC) * cst + (k % CR_KC) * st]. */
+CR_TEXT static void cr_post(const float *tws, const float *w, uint32_t lgm, cr_h *dst, uint32_t st,
+                              uint32_t cst, uint32_t k0, uint32_t k1) {
     const uint32_t m = 1u << lgm;
     const float *tw = tws + 2u * (m - 1u); /* exp(-2 pi i k / 2M) */
+#define CR_KI(k) (((k) / CR_KC) * cst + ((k) % CR_KC) * st)
     for (uint32_t k = k0; k < k1; k++) {
         if (k == 0u) {
             dst[0] = cr_f16(w[0] + w[1]);
             dst[1] = (cr_h)0.0f;
-            dst[st * m] = cr_f16(w[0] - w[1]);
-            dst[st * m + 1u] = (cr_h)0.0f;
+            dst[CR_KI(m)] = cr_f16(w[0] - w[1]);
+            dst[CR_KI(m) + 1u] = (cr_h)0.0f;
             continue;
         }
         if ((k & 3u) == 0u) { CR_PF(&w[2u * k + 16u]); CR_PF(&w[2u * (m - k) - 16u]); }
@@ -443,64 +504,238 @@ COLD_TEXT static void cr_post(const float *tws, const float *w, uint32_t lgm, cr
         float or_ = 0.5f * (ai - bi), oi = -0.5f * (ar - br);
         float wr = tw[2u * k], wi = tw[2u * k + 1u];
         float tr = or_ * wr - oi * wi, ti = or_ * wi + oi * wr;
-        dst[st * k] = cr_f16(er + tr);
-        dst[st * k + 1u] = cr_f16(ei + ti);
-        dst[st * (m - k)] = cr_f16(er - tr);
-        dst[st * (m - k) + 1u] = cr_f16(ti - ei);
+        dst[CR_KI(k)] = cr_f16(er + tr);
+        dst[CR_KI(k) + 1u] = cr_f16(ei + ti);
+        dst[CR_KI(m - k)] = cr_f16(er - tr);
+        dst[CR_KI(m - k) + 1u] = cr_f16(ti - ei);
     }
+#undef CR_KI
 }
 
-/* acc[k] = sum over the stored partitions p of X[head - p][k] * H[p][k], for k in [k0, k1). */
-COLD_TEXT static void cr_cmac(cr_lvl_t *L, uint32_t k0, uint32_t k1) {
-    const uint32_t nf = L->filled, parts = L->parts;
-    const uint32_t *xw[32];
-    const uint32_t *hw = (const uint32_t *)(const void *)L->H;
-    const uint32_t hsw = L->hs_h / 2u;
-    uint32_t np = cr_min(nf, 32u);
-    for (uint32_t p = 0u; p < np; p++) {
-        uint32_t xs = (L->head + parts - p) % parts;
-        xw[p] = (const uint32_t *)(const void *)&L->X[(size_t)xs * L->xs_h];
+/* A[k] = sum over the stored partitions p of X[head - p][k] * H[p][k] for k in [k0, k1), per output
+ * channel, stored straight into w in natural order as Z = A_L + j A_R over all N bins (Z[N - k] from
+ * the conjugate symmetry of A_L and A_R): one inverse FFT gives L (real) and R (imaginary). Two
+ * sequential write streams keep the cache for the X and H streams; cr_perm then bit-reverses w. */
+
+/* One bin of one partition: x times the stereo H into the sums. */
+#define CR_MAC1(xp, hp, lr, li, rr, ri) do {                                         \
+        float xr_, xi_, hlr_, hli_, hrr_, hri_;                                      \
+        cr_ld2h((xp), &xr_, &xi_);                                                   \
+        cr_ld2h((hp), &hlr_, &hli_);                                                 \
+        cr_ld2h((hp) + 1, &hrr_, &hri_);                                             \
+        lr += xr_ * hlr_; lr -= xi_ * hli_; li += xr_ * hli_; li += xi_ * hlr_;      \
+        rr += xr_ * hrr_; rr -= xi_ * hri_; ri += xr_ * hri_; ri += xi_ * hrr_;      \
+    } while (0)
+
+/* CMAC chunk loads by eDMA on the TONEX Pedal: the CPU sums one chunk from OCRAM2 while the next
+ * streams in from SDRAM (CPU line fills would stall it about as long as the arithmetic takes). Two
+ * software-started channels per level, no DMAMUX request, 32-byte bursts. A load is a chain of
+ * 64-byte minor loops, each linking to the next: the engine re-arbitrates between them, so the SAI
+ * channels (higher priority; their FIFO watermark leaves a few microseconds) are never held up by
+ * more than 64 bytes. bytes must be a multiple of 64, at most 511 x 64. The host build copies. */
+CR_TEXT static void cr_dma_go(uint32_t ch, void *dst, const void *src, uint32_t bytes) {
+#if defined(__arm__) && defined(TONEX_PEDAL_IK129)
+    volatile uint32_t *tcd = (volatile uint32_t *)(0x400E9000u + 32u * ch);
+    *(volatile uint8_t *)0x400E801Cu = (uint8_t)ch;     /* CDNE */
+    tcd[0] = (uint32_t)src;                             /* SADDR */
+    tcd[1] = (0x0505u << 16) | 32u;                     /* ATTR: 32-byte bursts | SOFF */
+    const uint32_t it = (1u << 15) | (ch << 9) | (bytes / 64u); /* ELINK to itself | count */
+    tcd[2] = 64u;                                       /* NBYTES: one minor loop */
+    tcd[3] = 0u;                                        /* SLAST */
+    tcd[4] = (uint32_t)dst;                             /* DADDR */
+    tcd[5] = (it << 16) | 32u;                          /* CITER | DOFF */
+    tcd[6] = 0u;                                        /* DLASTSGA */
+    tcd[7] = it << 16;                                  /* BITER | CSR */
+    __asm__ volatile("dsb" ::: "memory");
+    *(volatile uint8_t *)0x400E801Du = (uint8_t)ch;     /* SSRT */
+#else
+    (void)ch;
+    memcpy(dst, src, bytes);
+#endif
+}
+
+CR_TEXT static int cr_dma_done(uint32_t ch) {
+#if defined(__arm__) && defined(TONEX_PEDAL_IK129)
+    return (*(volatile uint16_t *)(0x400E9000u + 32u * ch + 0x1Cu) & 0x80u) != 0u;
+#else
+    (void)ch;
+    return 1;
+#endif
+}
+
+/* Drops the D-cache's copy of a DMA destination (it may hold lines read before the load). */
+CR_TEXT static void cr_dc_inval(const void *p, size_t n) {
+#if defined(__arm__)
+    uintptr_t a = (uintptr_t)p & ~(uintptr_t)31u, e = (uintptr_t)p + n;
+    __asm__ volatile("dsb" ::: "memory");
+    for (; a < e; a += 32u) *(volatile uint32_t *)0xE000EF5Cu = (uint32_t)a; /* DCIMVAC */
+    __asm__ volatile("dsb\n\tisb" ::: "memory");
+#else
+    (void)p; (void)n;
+#endif
+}
+
+/* Starts loading bin chunk c of level l (np partitions of H, all slots of X) into dbuf[b]. */
+CR_TEXT static void cr_dma_load(cr_lvl_t *L, uint32_t l, uint32_t c, uint32_t b, uint32_t np) {
+    const uint32_t ch = CR_DMA_CH0 + 2u * (CR_LEVELS - 1u - l); /* shorter deadline, higher priority */
+    cr_dma_go(ch, L->dbuf[b], &L->H[(size_t)c * L->hc_h], np * L->hs_h * (uint32_t)sizeof(cr_h));
+    cr_dma_go(ch + 1u, L->dbuf[b] + (size_t)np * L->hs_h, &L->X[(size_t)c * L->xc_h],
+              L->parts * L->xs_h * (uint32_t)sizeof(cr_h));
+    L->dpend = 1u;
+    L->dloads++;
+    L->dt0 = CR_CYC();
+}
+
+/* 1 once the pending load is in (and the cache dropped its stale lines), 0 while it streams. A load
+ * that never completes (a bus error) turns DMA off for the level: the CPU path takes over. */
+CR_TEXT static int cr_dma_wait(cr_lvl_t *L, uint32_t l, uint32_t np, int force) {
+    const uint32_t ch = CR_DMA_CH0 + 2u * (CR_LEVELS - 1u - l); /* shorter deadline, higher priority */
+    while (!(cr_dma_done(ch) && cr_dma_done(ch + 1u))) {
+        if (CR_CYC() - L->dt0 > L->dlat) L->dlat = CR_CYC() - L->dt0;
+        if (CR_CYC() - L->dt0 > CR_DMA_WAIT) { L->dma = 0u; L->dpend = 0u; return 1; }
+        if (!force) return 0;
     }
-    for (uint32_t k = k0; k < k1; k++) {
-        float lr = 0.0f, li = 0.0f, rr = 0.0f, ri = 0.0f;
-        const uint32_t *hk = &hw[2u * k];
-        for (uint32_t p = 0u; p < np; p++, hk += hsw) {
-            float xr, xi, hlr, hli, hrr, hri;
-            cr_h2f(xw[p][k], &xr, &xi);
-            cr_h2f(hk[0], &hlr, &hli);
-            cr_h2f(hk[1], &hrr, &hri);
-            lr += xr * hlr - xi * hli;
-            li += xr * hli + xi * hlr;
-            rr += xr * hrr - xi * hri;
-            ri += xr * hri + xi * hrr;
+    L->dpend = 0u;
+    if ((uintptr_t)L->dbuf[L->db] >= 0x20200000u) /* OCRAM2 is cached; DTCM is not */
+        cr_dc_inval(L->dbuf[L->db], (size_t)(np * L->hs_h + L->parts * L->xs_h) * sizeof(cr_h));
+    return 1;
+}
+
+/* Adds partitions [p0, p1) of one bin chunk (m bins; H of partition 0 at hb, X of slot 0 at xb) into
+ * the chunk sums L->acc (X slot of partition p is head - p). X and H are chunk-major: one chunk's pieces of all the
+ * partitions sit together, so a chunk is two nearly sequential SDRAM streams, prefetched ahead.
+ * Up to four partitions per pass share the sums in registers. */
+CR_TEXT static void cr_cmac_part(cr_lvl_t *L, const cr_h *hb, const cr_h *xb, uint32_t m, uint32_t p0, uint32_t p1) {
+    const uint32_t parts = L->parts, hsw = L->hs_h / 2u, xsw = L->xs_h / 2u;
+    const uint32_t *hw = (const uint32_t *)(const void *)hb;
+    const uint32_t *xw = (const uint32_t *)(const void *)xb;
+    uint32_t xs = (L->head + parts - p0) % parts;
+    for (uint32_t p = p0; p < p1;) {
+        const uint32_t g = cr_min(4u, p1 - p);
+        const uint32_t *x[4], *h[4];
+        for (uint32_t j = 0u; j < 4u; j++) {
+            const uint32_t jj = (j < g) ? j : 0u; /* unused lanes repeat lane 0 with no effect */
+            x[j] = &xw[(size_t)((xs + parts - jj) % parts) * xsw];
+            h[j] = &hw[(size_t)(p + jj) * hsw];
+            if (j < g) for (uint32_t i = 0u; i < 32u; i += 8u) { CR_PF(x[j] + i); CR_PF(h[j] + 2u * i); CR_PF(h[j] + 2u * i + 8u); }
         }
-        float *a = &L->acc[4u * k];
-        a[0] = lr; a[1] = li; a[2] = rr; a[3] = ri;
+        float *a = L->acc;
+        if (g == 4u) {
+            for (uint32_t i = 0u; i < m; i++, a += 4) {
+                if ((i & 7u) == 0u)
+                    for (uint32_t j = 0u; j < 4u; j++) { CR_PF(x[j] + i + 32u); CR_PF(h[j] + 2u * i + 64u); CR_PF(h[j] + 2u * i + 72u); }
+                float lr = a[0], li = a[1], rr = a[2], ri = a[3];
+                CR_MAC1(x[0] + i, h[0] + 2u * i, lr, li, rr, ri);
+                CR_MAC1(x[1] + i, h[1] + 2u * i, lr, li, rr, ri);
+                CR_MAC1(x[2] + i, h[2] + 2u * i, lr, li, rr, ri);
+                CR_MAC1(x[3] + i, h[3] + 2u * i, lr, li, rr, ri);
+                a[0] = lr; a[1] = li; a[2] = rr; a[3] = ri;
+            }
+        } else {
+            for (uint32_t j = 0u; j < g; j++) {
+                a = L->acc;
+                for (uint32_t i = 0u; i < m; i++, a += 4) {
+                    if ((i & 7u) == 0u) { CR_PF(x[j] + i + 32u); CR_PF(h[j] + 2u * i + 64u); CR_PF(h[j] + 2u * i + 72u); }
+                    float lr = a[0], li = a[1], rr = a[2], ri = a[3];
+                    CR_MAC1(x[j] + i, h[j] + 2u * i, lr, li, rr, ri);
+                    a[0] = lr; a[1] = li; a[2] = rr; a[3] = ri;
+                }
+            }
+        }
+        p += g;
+        xs = (xs + parts - g) % parts;
     }
 }
 
-COLD_TEXT static uint32_t cr_job_ops(const cr_lvl_t *L) {
+/* Writes the chunk sums into w in natural order as Z = A_L + j A_R over all N bins (Z[N - k] from
+ * the conjugate symmetry of A_L and A_R): one inverse FFT gives L (real) and R (imaginary). */
+CR_TEXT static void cr_cmac_out(cr_lvl_t *L, uint32_t kb, uint32_t m) {
+    const uint32_t n = L->N;
+    for (uint32_t i = 0u; i < m; i++) {
+        const uint32_t k = kb + i;
+        const float *a = &L->acc[4u * i];
+        const float lr = a[0], li = a[1], rr = a[2], ri = a[3];
+        float *z = &L->w[2u * k];
+        z[0] = lr - ri;
+        z[1] = li + rr;
+        if (k != 0u && k != n / 2u) {
+            z = &L->w[2u * (n - k)];
+            z[0] = lr + ri;
+            z[1] = rr - li;
+        }
+    }
+}
+
+/* In-place bit-reversal permutation of w for indices [i0, i1) (w sits in OCRAM2 on the pedal). */
+CR_TEXT static void cr_perm(float *w, uint32_t lg, uint32_t i0, uint32_t i1) {
+    for (uint32_t i = i0; i < i1; i++) {
+        uint32_t j = cr_rev(i, lg);
+        if (i < j) {
+            float r = w[2u * i], m = w[2u * i + 1u];
+            w[2u * i] = w[2u * j];
+            w[2u * i + 1u] = w[2u * j + 1u];
+            w[2u * j] = r;
+            w[2u * j + 1u] = m;
+        }
+    }
+}
+
+CR_TEXT static uint32_t cr_job_ops(const cr_lvl_t *L) {
     return cr_fft_ops(L->lg - 1u) + (L->N / 4u + 1u) * CR_W_POST + L->parts * L->bins * CR_W_MAC +
            cr_fft_ops(L->lg) + (2u * L->P) * CR_W_OLA;
 }
 
-COLD_TEXT static void cr_job_start(cr_lvl_t *L, uint32_t t0, uint32_t pd) {
+CR_TEXT static void cr_job_start(cr_lvl_t *L, uint32_t t0, uint32_t pd) {
+    if (CR_DMA_ON && L->dpend) { /* a dropped job's load: the channels must be idle before they are reused */
+        const uint32_t ch = CR_DMA_CH0 + 2u * (CR_LEVELS - 1u - L->lvl);
+        while (!(cr_dma_done(ch) && cr_dma_done(ch + 1u)))
+            if (CR_CYC() - L->dt0 > CR_DMA_WAIT) { L->dma = 0u; break; }
+        L->dpend = 0u;
+    }
+    L->dready = 0u;
+    L->blocked = 0u;
     L->t0 = t0;
     L->pd = pd;
     L->pos = 0u;
+    L->cp = 0u;
     L->job_cyc = 0u;
+    memset(L->ph_cyc, 0, sizeof(L->ph_cyc));
     memset(&L->f, 0, sizeof(L->f));
     L->phase = JP_FWD;
 }
 
-COLD_TEXT static void cr_job_run(cr_t *g, cr_lvl_t *L, uint32_t budget) {
-    uint32_t left = budget;
+#define CR_PH_ACC() do { uint32_t c_ = CR_CYC(); L->ph_cyc[ph - 1u] += c_ - c_prev; c_prev = c_; } while (0)
+CR_TEXT static void cr_job_run(cr_t *g, cr_lvl_t *L, uint32_t budget) {
+    uint32_t left = budget, c_prev = CR_CYC();
+    L->blocked = 0u;
     while (L->phase != JP_IDLE) {
         if (left == 0u) return;
+        const uint8_t ph = L->phase;
         switch (L->phase) {
         case JP_FWD: {
-            cr_fill_t fl = { CR_FILL_REAL, g->in_ring, L->t0 - L->P - L->pd, CR_MASK, L->P };
-            if (!cr_fft_job(g->tws, NULL, L->w, L->lg - 1u, 0, &fl, &L->f, &left)) return;
+            /* The segment is copied in order (a sequential read of the SDRAM ring), then bit-reversed
+             * in place in w: far cheaper than gathering it from SDRAM in bit-reversed order. */
+            const uint32_t half = L->N / 2u;
+            if (L->pos < half) {
+                const uint32_t n = cr_min(half - L->pos, cr_max1(left / CR_W_COPY));
+                const uint32_t start = L->t0 - L->P - L->pd;
+                for (uint32_t i = 2u * L->pos; i < 2u * (L->pos + n); i++) {
+                    if ((i & 7u) == 0u) CR_PF(&g->in_ring[(start + i + 32u) & CR_MASK]);
+                    L->w[i] = (i < L->P) ? g->in_ring[(start + i) & CR_MASK] : 0.0f;
+                }
+                L->pos += n;
+                left = cr_sub(left, n * CR_W_COPY);
+                break;
+            }
+            if (L->pos < 2u * half) {
+                const uint32_t n = cr_min(2u * half - L->pos, cr_max1(left / CR_W_PERM));
+                cr_perm(L->w, L->lg - 1u, L->pos - half, L->pos - half + n);
+                L->pos += n;
+                left = cr_sub(left, n * CR_W_PERM);
+                break;
+            }
+            cr_fill_t fl = { CR_FILL_NONE, NULL, 0u, 0u, 0u };
+            if (!cr_fft_job(g->tws, L->w, L->lg - 1u, 0, &fl, &L->f, &left)) { CR_PH_ACC(); return; }
             L->head = (L->head + 1u) % L->parts; /* the oldest slot: the last job has finished with it */
             if (L->filled < L->parts) L->filled++;
             L->phase = JP_POST;
@@ -510,25 +745,49 @@ COLD_TEXT static void cr_job_run(cr_t *g, cr_lvl_t *L, uint32_t budget) {
         case JP_POST: {
             const uint32_t kend = L->N / 4u + 1u;
             uint32_t n = cr_min(kend - L->pos, cr_max1(left / CR_W_POST));
-            cr_post(g->tws, L->w, L->lg - 1u, &L->X[(size_t)L->head * L->xs_h], 2u, L->pos, L->pos + n);
+            cr_post(g->tws, L->w, L->lg - 1u, &L->X[(size_t)L->head * L->xs_h], 2u, L->xc_h, L->pos, L->pos + n);
             L->pos += n;
             left = cr_sub(left, n * CR_W_POST);
             if (L->pos == kend) { L->phase = JP_CMAC; L->pos = 0u; }
             break;
         }
         case JP_CMAC: {
-            /* Per bin, all partitions with the sums in registers; X slot for partition p is head - p. */
+            /* Bin chunks, all partitions per chunk (cr_cmac); X slot for partition p is head - p. */
             const uint32_t bins = L->bins, nf = L->filled;
-            const uint32_t n = cr_min(bins - L->pos, cr_max1(left / (CR_W_MAC * nf)));
-            cr_cmac(L, L->pos, L->pos + n);
-            L->pos += n;
-            left = cr_sub(left, n * nf * CR_W_MAC);
-            if (L->pos == bins) { L->phase = JP_INV; memset(&L->f, 0, sizeof(L->f)); }
+            const uint32_t m = cr_min(CR_KC, bins - L->pos), np = cr_min(nf, CR_PARTS_MAX), c = L->pos / CR_KC;
+            const uint32_t l = (uint32_t)(L - g->L);
+            if (CR_DMA_ON && L->dma && np && !L->dready) { /* this chunk's load: started with the last one */
+                if (!L->dpend) cr_dma_load(L, l, c, L->db, np);
+                if (!cr_dma_wait(L, l, np, budget == CR_FORCE)) { L->blocked = 1u; L->dblocks++; return; } /* idle wait: not job time */
+                L->dready = L->dma;
+                if (L->dready && L->pos + m < bins) cr_dma_load(L, l, c + 1u, L->db ^ 1u, np);
+            }
+            const cr_h *hb = L->dready ? L->dbuf[L->db] : &L->H[(size_t)c * L->hc_h];
+            const cr_h *xb = L->dready ? L->dbuf[L->db] + (size_t)np * L->hs_h : &L->X[(size_t)c * L->xc_h];
+            if (L->cp == 0u) memset(L->acc, 0, 4u * m * sizeof(float));
+            uint32_t q = cr_min(np - L->cp, cr_max1(left / (CR_W_MAC * m)));
+            if (q < np - L->cp && q > 4u) q &= ~3u; /* whole groups of four (cr_cmac_part) */
+            if (q) cr_cmac_part(L, hb, xb, m, L->cp, L->cp + q);
+            L->cp += q;
+            left = cr_sub(left, cr_max1(q) * m * CR_W_MAC);
+            if (L->cp < np) break;
+            cr_cmac_out(L, L->pos, m);
+            L->cp = 0u;
+            L->pos += m;
+            if (L->dready) { L->db ^= 1u; L->dready = 0u; }
+            if (L->pos == bins) { L->phase = JP_INV; L->pos = 0u; memset(&L->f, 0, sizeof(L->f)); }
             break;
         }
         case JP_INV: {
-            cr_fill_t fl = { CR_FILL_ACC, NULL, 0u, 0u, 0u };
-            if (!cr_fft_job(g->tws, L->acc, L->w, L->lg, 1, &fl, &L->f, &left)) return;
+            if (L->pos < L->N) {
+                uint32_t n = cr_min(L->N - L->pos, cr_max1(left / CR_W_PERM));
+                cr_perm(L->w, L->lg, L->pos, L->pos + n);
+                L->pos += n;
+                left = cr_sub(left, n * CR_W_PERM);
+                break;
+            }
+            cr_fill_t fl = { CR_FILL_NONE, NULL, 0u, 0u, 0u };
+            if (!cr_fft_job(g->tws, L->w, L->lg, 1, &fl, &L->f, &left)) { CR_PH_ACC(); return; }
             L->phase = JP_OLA;
             L->pos = 0u;
             break;
@@ -553,6 +812,11 @@ COLD_TEXT static void cr_job_run(cr_t *g, cr_lvl_t *L, uint32_t budget) {
             L->phase = JP_IDLE;
             break;
         }
+        if (ph >= JP_FWD && ph <= JP_OLA) CR_PH_ACC();
+        if (L->phase == JP_IDLE) {
+            memcpy(L->ph_pub, L->ph_cyc, sizeof(L->ph_pub));
+            memset(L->ph_cyc, 0, sizeof(L->ph_cyc));
+        }
     }
 }
 
@@ -560,33 +824,30 @@ COLD_TEXT static void cr_job_run(cr_t *g, cr_lvl_t *L, uint32_t budget) {
  * block for the rest of the job (millions of cycles on the last level), drop this segment. The input
  * spectrum slot is still advanced (zeroed if the job had not stored it), so the delay line stays
  * aligned; the cost is one segment missing from that level's part of the tail. */
-COLD_TEXT static void cr_job_drop(cr_lvl_t *L) {
+CR_TEXT static void cr_job_drop(cr_lvl_t *L) {
     if (L->phase == JP_FWD) {
         L->head = (L->head + 1u) % L->parts;
         if (L->filled < L->parts) L->filled++;
     }
     if (L->phase == JP_FWD || L->phase == JP_POST)
-        memset(&L->X[(size_t)L->head * L->xs_h], 0, (size_t)L->xs_h * sizeof(cr_h));
+        for (uint32_t c = 0u; c < L->bins; c += CR_KC)
+            memset(&L->X[(size_t)(c / CR_KC) * L->xc_h + (size_t)L->head * L->xs_h], 0, (size_t)L->xs_h * sizeof(cr_h));
     L->phase = JP_IDLE;
 }
 
-/* Slot stride in fp16 values for n of them: whole cache lines, and past one 8 KB cache way an odd
- * line count mod 256 (= 1), so the partitions' streams in cr_cmac sit in different sets of the
- * 4-way D-cache instead of all aliasing to the same ones. */
-COLD_TEXT static uint32_t cr_stride(uint32_t n) {
-    uint32_t lines = (n * (uint32_t)sizeof(cr_h) + 31u) / 32u;
-    if (lines >= 256u) lines += (257u - lines % 256u) % 256u;
-    return lines * 32u / (uint32_t)sizeof(cr_h);
+/* Bytes of a chunk-major spectrum store with chunk stride cst (fp16 values). */
+CR_TEXT static size_t cr_chunked_bytes(const cr_lvl_t *L, uint32_t cst) {
+    return (size_t)((L->bins + CR_KC - 1u) / CR_KC) * cst * sizeof(cr_h);
 }
 
-COLD_TEXT static size_t cr_x_bytes(const cr_lvl_t *L, uint32_t l) {
-    size_t x = (size_t)L->parts_max * L->xs_h * sizeof(cr_h);
+CR_TEXT static size_t cr_x_bytes(const cr_lvl_t *L, uint32_t l) {
+    size_t x = cr_chunked_bytes(L, L->xc_h);
     if (l == CR_LEVELS - 1u && x < 2u * (size_t)CONV_REV_MAX_SAMPLES * sizeof(float))
         x = 2u * (size_t)CONV_REV_MAX_SAMPLES * sizeof(float); /* doubles as the upload staging */
     return x;
 }
 
-COLD_TEXT int conv_rev_init(void) {
+CR_TEXT int conv_rev_init(void) {
     if (g_cr) return 1;
     if (!sdram_ok()) return 0;
     cr_lvl_t lv[CR_LEVELS];
@@ -594,6 +855,7 @@ COLD_TEXT int conv_rev_init(void) {
     memset(lv, 0, sizeof(lv));
     for (uint32_t l = 0u; l < CR_LEVELS; l++) {
         cr_lvl_t *L = &lv[l];
+        L->lvl = l;
         L->P = (uint32_t)CR_B << CR_LVL_SHIFT(l);
         L->lg = 1u;
         while ((1u << L->lg) < 2u * L->P) L->lg++;
@@ -601,8 +863,8 @@ COLD_TEXT int conv_rev_init(void) {
         L->bins = L->N / 2u + 1u;
         L->S = (l == 0u) ? 0u : 2u * L->P;
         L->So = (l < CR_FIRST) ? 0u : L->S - CR_WET_DELAY;
-        L->xs_h = cr_stride(2u * L->bins);
-        L->hs_h = cr_stride(4u * L->bins);
+        L->xs_h = 2u * CR_KC;
+        L->hs_h = 4u * CR_KC;
     }
     for (uint32_t l = 0u; l < CR_LEVELS; l++) {
         cr_lvl_t *L = &lv[l];
@@ -610,8 +872,10 @@ COLD_TEXT int conv_rev_init(void) {
         L->parts_max = (l >= CR_FIRST && end > L->So) ? (end - L->So + L->P - 1u) / L->P : 0u;
         if (!L->parts_max) continue;
         if (L->parts_max > CR_PARTS_MAX) return 0;
-        need += (size_t)L->parts_max * L->hs_h * sizeof(cr_h) + cr_x_bytes(L, l) +
-                (2u * L->N + 4u * L->bins) * sizeof(float) + 4u * 32u;
+        L->xc_h = L->parts_max * L->xs_h;
+        L->hc_h = L->parts_max * L->hs_h;
+        need += cr_chunked_bytes(L, L->hc_h) + cr_x_bytes(L, l) +
+                (2u * L->N + 4u * CR_KC) * sizeof(float) + 4u * 32u;
     }
     if (sdram_bytes_free() < need + 0x400000u) return 0; /* leave the looper at least 4 MB */
     cr_t *g = (cr_t *)sdram_alloc(sizeof(cr_t));
@@ -626,11 +890,32 @@ COLD_TEXT int conv_rev_init(void) {
         cr_lvl_t *L = &g->L[l];
         *L = lv[l];
         if (!L->parts_max) continue;
-        L->H = (cr_h *)sdram_alloc((size_t)L->parts_max * L->hs_h * sizeof(cr_h));
+        L->H = (cr_h *)sdram_alloc(cr_chunked_bytes(L, L->hc_h));
         L->X = (cr_h *)sdram_alloc(cr_x_bytes(L, l));
-        L->w = (float *)sdram_alloc(2u * L->N * sizeof(float));
-        L->acc = (float *)sdram_alloc(4u * L->bins * sizeof(float));
+        L->w = (float *)cr_fast_alloc(2u * L->N * sizeof(float));
+        L->acc = (float *)cr_fast_alloc(4u * CR_KC * sizeof(float));
         if (!L->H || !L->X || !L->w || !L->acc) return 0;
+    }
+#if CR_DMA_ON
+    size_t dpool_off = 0u;
+#endif
+    for (uint32_t l = CR_LEVELS; l-- > CR_BG_FIRST;) { /* DMA chunk buffers: DTCM first to the last level */
+        cr_lvl_t *L = &g->L[l];
+#if CR_DMA_ON
+        const size_t db = (size_t)L->parts_max * (L->hs_h + L->xs_h) * sizeof(cr_h);
+        if (!L->parts_max) continue;
+        for (uint32_t b = 0u; b < 2u; b++) {
+            if (dpool_off + db <= sizeof(g_cr_dpool)) {
+                L->dbuf[b] = (cr_h *)(void *)&g_cr_dpool[dpool_off];
+                dpool_off += db;
+            } else {
+                L->dbuf[b] = (cr_h *)ocram_alloc(db);
+            }
+        }
+        L->dma = L->dbuf[0] && L->dbuf[1];
+#else
+        (void)L;
+#endif
     }
     g->stage = (float *)(void *)g->L[CR_LEVELS - 1u].X;
     for (uint32_t s = 0u; s < CR_NMAX_LOG2; s++) {
@@ -656,13 +941,13 @@ COLD_TEXT int conv_rev_init(void) {
     return 1;
 }
 
-COLD_TEXT size_t conv_rev_sdram_bytes(void) { return g_cr ? g_cr->bytes : 0u; }
+CR_TEXT size_t conv_rev_sdram_bytes(void) { return g_cr ? g_cr->bytes : 0u; }
 
-COLD_TEXT void conv_rev_begin_block(void) {
+CR_TEXT void conv_rev_begin_block(void) {
     if (g_cr) g_cr->blk++;
 }
 
-COLD_TEXT static void cr_reset_run(cr_t *g) {
+CR_TEXT static void cr_reset_run(cr_t *g) {
     for (uint32_t l = 0u; l < CR_LEVELS; l++) {
         cr_lvl_t *L = &g->L[l];
         L->phase = JP_IDLE;
@@ -671,20 +956,22 @@ COLD_TEXT static void cr_reset_run(cr_t *g) {
     }
     g->t = 0u;
     g->n48 = 0u;
+#if CR_D > 1
     memset(g->dh, 0, sizeof(g->dh));
     memset(g->uh_l, 0, sizeof(g->uh_l));
     memset(g->uh_r, 0, sizeof(g->uh_r));
+#endif
     g->clear_pos = 0u;
     g->lp_l = g->lp_r = 0.0f;
     g->run = 1u;
 }
 
-COLD_TEXT static void cr_stat(cr_t *g, uint32_t i, uint32_t cyc) {
+CR_TEXT static void cr_stat(cr_t *g, uint32_t i, uint32_t cyc) {
     g->st_sum[i] += cyc;
     if (cyc > g->st_max[i]) g->st_max[i] = cyc;
 }
 
-COLD_TEXT void conv_rev_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
+CR_TEXT void conv_rev_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_BLOCK_SIZE], const fx_block_t *b) {
     cr_t *g = g_cr;
     if (!g || !b || g->state != CONV_REV_READY) return;
     const uint32_t c_in = CR_CYC();
@@ -722,8 +1009,9 @@ COLD_TEXT void conv_rev_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_B
         return;
     }
 
-    /* Decimate: engine sample k = the filtered 48 kHz input at CR_D k + CR_D - 1. */
     const uint32_t n0 = g->n48;
+#if CR_D > 1
+    /* Decimate: engine sample k = the filtered 48 kHz input at CR_D k + CR_D - 1. */
     for (int i = 0; i < DSP_BLOCK_SIZE; i++) g->dh[(n0 + (uint32_t)i) & (CR_DH - 1u)] = 0.5f * (l[i] + r[i]);
     for (uint32_t k = 0u; k < CR_B; k++) {
         const uint32_t nn = n0 + CR_D * k + CR_D - 1u;
@@ -731,6 +1019,9 @@ COLD_TEXT void conv_rev_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_B
         for (uint32_t j = 0u; j < CR_T; j++) acc += k_cr_fir[j] * g->dh[(nn - j) & (CR_DH - 1u)];
         g->in_ring[(g->t + k) & CR_MASK] = acc;
     }
+#else
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) g->in_ring[(g->t + (uint32_t)i) & CR_MASK] = 0.5f * (l[i] + r[i]);
+#endif
     g->n48 = n0 + DSP_BLOCK_SIZE;
     g->t += CR_B;
     const uint32_t t = g->t;
@@ -768,7 +1059,8 @@ COLD_TEXT void conv_rev_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_B
             }
             if (lim) {
                 uint32_t cs = CR_CYC();
-                while (L->phase != JP_IDLE && CR_CYC() - cs < lim) cr_job_run(g, L, CR_SLICE);
+                do cr_job_run(g, L, CR_SLICE);
+                while (L->phase != JP_IDLE && !L->blocked && CR_CYC() - cs < lim);
                 L->job_cyc += CR_CYC() - cs;
             }
         } else if (L->phase != JP_IDLE) {
@@ -777,7 +1069,8 @@ COLD_TEXT void conv_rev_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_B
             uint32_t cs = CR_CYC();
             if (!L->cyc_budget) cr_job_run(g, L, L->quota);
             else
-                while (L->phase != JP_IDLE && CR_CYC() - cs < L->cyc_budget) cr_job_run(g, L, CR_SLICE);
+                do cr_job_run(g, L, CR_SLICE);
+                while (L->phase != JP_IDLE && !L->blocked && CR_CYC() - cs < L->cyc_budget);
             L->job_cyc += CR_CYC() - cs;
         }
         uint32_t c1 = CR_CYC();
@@ -790,6 +1083,7 @@ COLD_TEXT void conv_rev_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_B
     }
     cr_stat(g, 0u, CR_CYC() - c0);
 
+#if CR_D > 1
     for (uint32_t k = 0u; k < CR_B; k++) { /* this block's wet samples (x CR_D: zero-stuffing gain) */
         const uint32_t ti = t - CR_B + k, o = ti & CR_MASK;
         g->uh_l[ti & (CR_UH - 1u)] = (float)CR_D * g->out_l[o];
@@ -816,6 +1110,19 @@ COLD_TEXT void conv_rev_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_B
         l[i] = l[i] * dry_g + lp_l * wet_g;
         r[i] = r[i] * dry_g + lp_r * wet_g;
     }
+#else
+    float lp_l = g->lp_l, lp_r = g->lp_r;
+    for (int i = 0; i < DSP_BLOCK_SIZE; i++) {
+        const uint32_t o = (t - CR_B + (uint32_t)i) & CR_MASK;
+        const float wl = g->out_l[o], wr = g->out_r[o];
+        g->out_l[o] = 0.0f;
+        g->out_r[o] = 0.0f;
+        lp_l += a * (wl - lp_l);
+        lp_r += a * (wr - lp_r);
+        l[i] = l[i] * dry_g + lp_l * wet_g;
+        r[i] = r[i] * dry_g + lp_r * wet_g;
+    }
+#endif
     if (!cr_finite(lp_l) || !cr_finite(lp_r)) { lp_l = lp_r = 0.0f; g->run = 0u; }
     g->lp_l = lp_l;
     g->lp_r = lp_r;
@@ -834,7 +1141,7 @@ COLD_TEXT void conv_rev_process(int sidx, float l[DSP_BLOCK_SIZE], float r[DSP_B
 
 /* ---------------------------------------------------------------- upload + spectrum build */
 
-COLD_TEXT int conv_rev_upload_begin(uint32_t len, uint8_t channels) {
+CR_TEXT int conv_rev_upload_begin(uint32_t len, uint8_t channels) {
     cr_t *g = g_cr;
     if (!g || len == 0u || len > CONV_REV_MAX_SAMPLES || channels < 1u || channels > 2u) return 0;
     g->state = CONV_REV_UPLOAD; /* the engine stops reading the spectra and the last level's X */
@@ -847,7 +1154,7 @@ COLD_TEXT int conv_rev_upload_begin(uint32_t len, uint8_t channels) {
     return 1;
 }
 
-COLD_TEXT int conv_rev_upload_put(uint8_t ch, uint32_t offset, const float *pcm, uint32_t n) {
+CR_TEXT int conv_rev_upload_put(uint8_t ch, uint32_t offset, const float *pcm, uint32_t n) {
     cr_t *g = g_cr;
     if (!g || g->state != CONV_REV_UPLOAD || ch >= g->channels || offset > g->len || n > g->len - offset) return 0;
     memcpy(&g->stage[(size_t)ch * CONV_REV_MAX_SAMPLES + offset], pcm, n * sizeof(float));
@@ -855,10 +1162,14 @@ COLD_TEXT int conv_rev_upload_put(uint8_t ch, uint32_t offset, const float *pcm,
     return 1;
 }
 
-COLD_TEXT int conv_rev_upload_commit(void) {
+CR_TEXT int conv_rev_upload_commit(void) {
     cr_t *g = g_cr;
     if (!g || g->state != CONV_REV_UPLOAD || g->received < g->len * g->channels) return 0;
+#if CR_D > 1
     g->leni = cr_min((g->len + CR_T / 2u + CR_D * CR_IRQ + CR_D - 1u) / CR_D, CR_MAXI);
+#else
+    g->leni = g->len;
+#endif
     for (uint32_t l = 0u; l < CR_LEVELS; l++) {
         cr_lvl_t *L = &g->L[l];
         uint32_t p = (g->leni > L->So) ? (g->leni - L->So + L->P - 1u) / L->P : 0u;
@@ -876,7 +1187,7 @@ COLD_TEXT int conv_rev_upload_commit(void) {
 }
 
 #ifdef TONEX_PEDAL_IK129
-COLD_TEXT int conv_rev_favorite_begin(uint32_t len, uint8_t channels, uint8_t slot, const uint8_t label[8]) {
+CR_TEXT int conv_rev_favorite_begin(uint32_t len, uint8_t channels, uint8_t slot, const uint8_t label[8]) {
     cr_t *g = g_cr;
     if (!g || !g->bank || slot != g->count + 1u || slot > CONV_REV_FAVORITES ||
         !conv_rev_upload_begin(len, channels)) return 0;
@@ -885,7 +1196,7 @@ COLD_TEXT int conv_rev_favorite_begin(uint32_t len, uint8_t channels, uint8_t sl
     return 1;
 }
 
-COLD_TEXT int conv_rev_select(uint8_t slot) {
+CR_TEXT int conv_rev_select(uint8_t slot) {
     cr_t *g = g_cr;
     if (!g || !slot || slot > g->count || g->state == CONV_REV_UPLOAD || g->saving) return 0;
     if (slot == g->selected) return 1;
@@ -897,7 +1208,7 @@ COLD_TEXT int conv_rev_select(uint8_t slot) {
     return conv_rev_upload_commit();
 }
 
-COLD_TEXT const char *conv_rev_step(int delta) {
+CR_TEXT const char *conv_rev_step(int delta) {
     cr_t *g = g_cr;
     if (!g || !g->count) return "NO IR";
     int start = g->selected ? g->selected - 1 : (delta > 0 ? -1 : 0);
@@ -906,7 +1217,7 @@ COLD_TEXT const char *conv_rev_step(int delta) {
 }
 #endif
 
-COLD_TEXT void conv_rev_clear(void) {
+CR_TEXT void conv_rev_clear(void) {
     if (!g_cr) return;
     g_cr->state = CONV_REV_EMPTY;
 #ifdef TONEX_PEDAL_IK129
@@ -916,7 +1227,7 @@ COLD_TEXT void conv_rev_clear(void) {
 
 /* One slice of the spectrum build: per level, partition and channel, a real FFT of that piece of
  * the IR into H (a mono IR fills both sides). */
-COLD_TEXT int conv_rev_build_step(void) {
+CR_TEXT int conv_rev_build_step(void) {
     cr_t *g = g_cr;
     if (!g || g->state != CONV_REV_BUILDING) return 0;
     if (g->b_dec) { /* IR to the engine rate in place: y[i] = D sum h[j] x[D (i - CR_IRQ) + 31 - j] */
@@ -929,6 +1240,14 @@ COLD_TEXT int conv_rev_build_step(void) {
                 continue;
             }
 #endif
+#if CR_D == 1
+#ifdef TONEX_PEDAL_IK129
+            if (g->saving) g->bank[g->saving - 1u][g->b_dch][i] = cr_f16(x[i]);
+#else
+            (void)x;
+#endif
+            continue;
+#else
             float acc = 0.0f;
             for (uint32_t j = 0u; j < CR_T; j++) {
                 int32_t m = (int32_t)(CR_D * i + CR_T / 2u) - (int32_t)(CR_D * CR_IRQ) - (int32_t)j;
@@ -939,13 +1258,16 @@ COLD_TEXT int conv_rev_build_step(void) {
             if (g->saving) g->bank[g->saving - 1u][g->b_dch][i] = cr_f16(acc);
 #endif
             if (i < CR_HEAD) g->b_head[i] = acc; else x[i] = acc;
+#endif
         }
         g->b_di = end;
         if (end == g->leni) {
+#if CR_D > 1
 #ifdef TONEX_PEDAL_IK129
             if (!g->recalling)
 #endif
                 memcpy(x, g->b_head, cr_min(CR_HEAD, g->leni) * sizeof(float));
+#endif
             g->b_di = 0u;
             if (++g->b_dch >= g->channels) g->b_dec = 0u;
         }
@@ -975,7 +1297,7 @@ COLD_TEXT int conv_rev_build_step(void) {
         uint32_t start = L->So + g->b_part * L->P;
         cr_fill_t fl = { CR_FILL_REAL, &g->stage[(size_t)g->b_ch * CONV_REV_MAX_SAMPLES], start, 0xFFFFFFFFu,
                          cr_min(L->P, g->leni - start) };
-        if (!cr_fft_job(g->tws, NULL, L->w, L->lg - 1u, 0, &fl, &g->b_f, &left)) return 1;
+        if (!cr_fft_job(g->tws, L->w, L->lg - 1u, 0, &fl, &g->b_f, &left)) return 1;
         g->b_phase = 1u;
         g->b_pos = 0u;
         return 1;
@@ -983,8 +1305,8 @@ COLD_TEXT int conv_rev_build_step(void) {
     const uint32_t kend = L->N / 4u + 1u;
     cr_h *h = &L->H[(size_t)g->b_part * L->hs_h];
     uint32_t n = cr_min(kend - g->b_pos, left / CR_W_POST);
-    cr_post(g->tws, L->w, L->lg - 1u, h + 2u * g->b_ch, 4u, g->b_pos, g->b_pos + n);
-    if (g->channels == 1u) cr_post(g->tws, L->w, L->lg - 1u, h + 2u, 4u, g->b_pos, g->b_pos + n);
+    cr_post(g->tws, L->w, L->lg - 1u, h + 2u * g->b_ch, 4u, L->hc_h, g->b_pos, g->b_pos + n);
+    if (g->channels == 1u) cr_post(g->tws, L->w, L->lg - 1u, h + 2u, 4u, L->hc_h, g->b_pos, g->b_pos + n);
     g->b_pos += n;
     if (g->b_pos < kend) return 1;
     g->b_phase = 0u;
@@ -993,27 +1315,33 @@ COLD_TEXT int conv_rev_build_step(void) {
     return 1;
 }
 
-COLD_TEXT int conv_rev_bg_step(void) {
+CR_TEXT int conv_rev_bg_step(void) {
     cr_t *g = g_cr;
     if (!g) return 0;
     if (g->state == CONV_REV_BUILDING) return conv_rev_build_step();
     if (g->state != CONV_REV_READY || g->run != 2u) return 0;
-    cr_lvl_t *L = NULL;
-    for (uint32_t k = CR_BG_FIRST; k < CR_LEVELS; k++) { /* earliest deadline first */
-        cr_lvl_t *c = &g->L[k];
-        if (c->phase != JP_IDLE && (!L || c->P - c->cnt < L->P - L->cnt)) L = c;
+    uint32_t tried = 0u;
+    for (;;) { /* earliest deadline first; a job waiting for its DMA load passes the time on */
+        cr_lvl_t *L = NULL;
+        for (uint32_t k = CR_BG_FIRST; k < CR_LEVELS; k++) {
+            cr_lvl_t *c = &g->L[k];
+            if (c->phase != JP_IDLE && !(tried & (1u << k)) && (!L || c->P - c->cnt < L->P - L->cnt)) L = c;
+        }
+        if (!L) return 0;
+        tried |= 1u << L->lvl;
+        uint32_t cs = CR_CYC(), n = 0u;
+        do { cr_job_run(g, L, CR_SLICE); n++; }
+        while (L->phase != JP_IDLE && !L->blocked && CR_CYC() - cs < CR_BG_CYC);
+        uint32_t c = CR_CYC() - cs;
+        if (n == 1u && L->blocked) continue; /* it only found its DMA load still streaming */
+        L->job_cyc += c;
+        g->st_sum[L->lvl] += c; /* per-level averages include idle-time work */
+        if (c > g->bg_max) g->bg_max = c;
+        return 1;
     }
-    if (!L) return 0;
-    uint32_t cs = CR_CYC();
-    while (L->phase != JP_IDLE && CR_CYC() - cs < CR_BG_CYC) cr_job_run(g, L, CR_SLICE);
-    uint32_t c = CR_CYC() - cs;
-    L->job_cyc += c;
-    g->st_sum[L - g->L] += c; /* per-level averages include idle-time work */
-    if (c > g->bg_max) g->bg_max = c;
-    return 1;
 }
 
-COLD_TEXT void conv_rev_get_status(conv_rev_status_t *s) {
+CR_TEXT void conv_rev_get_status(conv_rev_status_t *s) {
     memset(s, 0, sizeof(*s));
     s->max_len = CONV_REV_MAX_SAMPLES;
     if (!g_cr) { s->state = CONV_REV_NO_MEM; return; }
@@ -1034,4 +1362,14 @@ COLD_TEXT void conv_rev_get_status(conv_rev_status_t *s) {
     s->assist = g_cr->assist;
     s->bg_max = g_cr->bg_max_pub;
     for (uint32_t i = 0u; i < 3u; i++) s->job_est[i] = g_cr->L[CR_BG_FIRST + i].est;
+    for (uint32_t l = 0u; l < CR_LEVELS; l++) memcpy(s->phase_cyc[l], g_cr->L[l].ph_pub, sizeof(s->phase_cyc[l]));
+    if (!g_cr->L[0].parts_max) { /* level 0 unused: its PROFILE row reports the DMA state (x16 for the reply) */
+        for (uint32_t l = CR_BG_FIRST; l < CR_LEVELS; l++) s->phase_cyc[0][0] |= (uint32_t)g_cr->L[l].dma << (4u + l);
+        s->phase_cyc[0][1] = g_cr->L[CR_LEVELS - 1u].dloads << 4;
+        s->phase_cyc[0][2] = g_cr->L[CR_LEVELS - 1u].dblocks << 4;
+#if defined(__arm__) && defined(TONEX_PEDAL_IK129)
+        s->phase_cyc[0][3] = (*(volatile uint32_t *)0x400E8004u & 0xFFFFu) << 4; /* DMA_ES */
+#endif
+        s->phase_cyc[0][4] = g_cr->L[CR_LEVELS - 1u].dlat;
+    }
 }
