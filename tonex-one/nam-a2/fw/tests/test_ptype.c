@@ -8,6 +8,8 @@
 #include <string.h>
 
 #include "../ptype.c"
+#include "../ik125_alt.h"
+#include "../knob_pickup.h"
 
 static int g_fail;
 #define CHECK(cond, what) do { if (!(cond)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, what); g_fail = 1; } } while (0)
@@ -26,6 +28,10 @@ static int g_installed = 1;
 int qspi_is_openrig_installed(void) { return g_installed; }
 
 dsp_state_t *dsp_state(void) { return &g_st; }
+knob_target_t knob_map_get(const knob_map_t *m, uint8_t layer, uint8_t knob) {
+    if (knob < KNOB_COUNT) return m->t[layer][knob];
+    return (knob_target_t){m->main_packed[layer], 0u};
+}
 void dsp_set_fx_model(uint8_t block, uint8_t model) { g_st.fx[block].model = model & 0x7Fu; }
 void dsp_set_fx_param(uint8_t block, uint8_t pidx, uint8_t val) {
     g_st.fx[block].p[pidx] = val & 0x7Fu;
@@ -111,6 +117,97 @@ static void knobs(uint8_t b, uint8_t a, uint8_t c, uint8_t d, uint8_t e) {
 static int knobs_are(uint8_t b, const uint8_t want[4]) { return memcmp(g_st.fx[b].p, want, 4) == 0; }
 
 /* ---- tests ---- */
+
+static void pedal_alt_preserves_other_knob_jobs(void) {
+    fresh();
+    g_st.knobs.t[1][0].block = KNOB_BUILTIN;
+    g_st.knobs.t[1][1].block = FX_DRIVE;
+    g_st.knobs.t[1][2].block = KNOB_BUILTIN;
+    g_st.knobs.main_packed[1] = KNOB_PACK_BUILTIN;
+    CHECK(!ik_alt_builtin(&g_st, IK125_KNOB_BASS), "main layer not remapped");
+    g_st.alt_layer = 1u;
+    CHECK(ik_alt_builtin(&g_st, IK125_KNOB_GAIN) && ik_alt_builtin(&g_st, IK125_KNOB_BASS) &&
+          !ik_alt_builtin(&g_st, IK125_KNOB_MID) && ik_alt_builtin(&g_st, IK125_KNOB_TREBLE) &&
+          ik_alt_builtin(&g_st, IK125_KNOB_VOLUME), "ALT reverb and explicit assignments");
+    g_st.stomp_mode = 3u;
+    CHECK(!ik_alt_builtin(&g_st, IK125_KNOB_VOLUME), "looper level");
+    g_st.stomp_mode = 4u;
+    CHECK(!ik_alt_builtin(&g_st, IK125_KNOB_VOLUME), "pedalboard volume");
+}
+
+static void pedal_alt_reverb_mix(void) {
+    fresh();
+    g_st.input_trim_cc = 73u;
+    g_st.fx[FX_REVERB].model = model_of(FXCAT_EXT, FXEXT_CONV_REVERB);
+    knobs(FX_REVERB, 13, 105, 64, 24);
+    ik_alt_target_t t = ik_alt_target(&g_st, IK125_KNOB_GAIN);
+    CHECK(t.block == FX_REVERB && t.cc == 24u, "pickup uses convolution mix");
+    ik_alt_apply(&g_st, IK125_KNOB_GAIN, t, 57u);
+    CHECK(g_st.fx[FX_REVERB].enabled && knobs_are(FX_REVERB, (uint8_t[]){13, 105, 64, 57}) &&
+          g_st.input_trim_cc == 73u, "convolution mix leaves level and input trim alone");
+    ik_alt_apply(&g_st, IK125_KNOB_GAIN, t, 0u);
+    CHECK(!g_st.fx[FX_REVERB].enabled, "minimum bypasses convolution");
+    g_st.fx[FX_REVERB].model = 0u;
+    ik_alt_apply(&g_st, IK125_KNOB_GAIN, ik_alt_target(&g_st, IK125_KNOB_GAIN), 46u);
+    CHECK(knobs_are(FX_REVERB, (uint8_t[]){13, 105, 46, 0}), "standard Hall uses its own mix parameter");
+}
+
+static void pedal_alt_controls_share_speed_not_amount(void) {
+    fresh();
+    knobs(FX_MOD, 28, 52, 48, 24);
+    knobs(FX_MOD2, 34, 72, 64, 56);
+    g_st.fx[FX_DELAY].model = 1u;
+    knobs(FX_DELAY, 46, 46, 36, 72);
+    ik_alt_target_t t = ik_alt_target(&g_st, IK125_KNOB_VOLUME);
+    knob_pickup_slot_t pickup = {0};
+    CHECK(t.cc == 81u && knob_pickup_step(&pickup, 1, 0.2f, 0.3f, t.cc / 127.0f) == KNOB_PICKUP_TURN_UP,
+          "Depth catches inverted time");
+    CHECK(g_st.fx[FX_MOD2].model == 0u && pt_count(PT_SLOT_LIVE) == 0, "pickup did not edit the chain");
+    g_st.tempo.div[FX_DELAY] = 1u;
+    CHECK(ik_alt_apply(&g_st, IK125_KNOB_VOLUME, t, 100u) == PT_OK, "speed first prepares optical tremolo");
+    CHECK(g_st.fx[FX_MOD2].model == 3u && g_st.fx[FX_MOD2].p[0] == 100u &&
+          g_st.fx[FX_DELAY].p[0] == 27u && !g_st.tempo.div[FX_DELAY], "clockwise speeds trem and shortens delay");
+    CHECK(!g_st.fx[FX_MOD2].enabled && !g_st.fx[FX_DELAY].enabled, "speed did not enable either effect");
+    CHECK(ik_alt_target(&g_st, IK125_KNOB_VOLUME).cc == 100u, "speed readback");
+
+    t = ik_alt_target(&g_st, IK125_KNOB_BASS);
+    ik_alt_apply(&g_st, IK125_KNOB_BASS, t, 95u);
+    t = ik_alt_target(&g_st, IK125_KNOB_MID);
+    ik_alt_apply(&g_st, IK125_KNOB_MID, t, 67u);
+    t = ik_alt_target(&g_st, IK125_KNOB_TREBLE);
+    ik_alt_apply(&g_st, IK125_KNOB_TREBLE, t, 32u);
+    CHECK(g_st.fx[FX_MOD2].enabled && g_st.fx[FX_MOD2].p[2] == 95u && g_st.fx[FX_MOD2].p[0] == 100u &&
+          g_st.fx[FX_MOD].enabled && g_st.fx[FX_MOD].p[2] == 67u && g_st.fx[FX_MOD].p[0] == 28u &&
+          g_st.fx[FX_DELAY].enabled && g_st.fx[FX_DELAY].p[2] == 32u && g_st.fx[FX_DELAY].p[0] == 27u,
+          "Compressor, Gate and Presence can run simultaneously without disturbing rates");
+    ik_alt_apply(&g_st, IK125_KNOB_TREBLE, t, 2u);
+    CHECK(!g_st.fx[FX_DELAY].enabled && g_st.fx[FX_MOD2].enabled, "minimum bypasses just the delay");
+    pt_switch_type(FX_MOD2, 0u, 0u, NULL);
+    CHECK(knobs_are(FX_MOD2, (uint8_t[]){34, 72, 64, 56}), "prior phaser remembered");
+}
+
+static void pedal_alt_respects_reassigned_blocks(void) {
+    fresh();
+    knobs(FX_MOD2, 34, 72, 65, 56);
+    g_st.fx[FX_DELAY].enabled = 1u; /* tape */
+    CHECK(ik_alt_target(&g_st, IK125_KNOB_BASS).block == IK_ALT_NONE, "leave edited phaser alone");
+    CHECK(ik_alt_target(&g_st, IK125_KNOB_TREBLE).block == IK_ALT_NONE, "leave tape alone");
+    g_st.fx[FX_FILTER].model = model_of(FXCAT_MOD2, 4);
+    g_st.fx[FX_FILTER].enabled = 1u;
+    g_st.fx[FX_GATE].model = model_of(FXCAT_MOD, 1);
+    g_st.fx[FX_GATE].enabled = 1u;
+    CHECK(ik_alt_target(&g_st, IK125_KNOB_MID).block == FX_GATE, "live tri-chorus beats bypassed stereo chorus");
+    ik_alt_target_t t = ik_alt_target(&g_st, IK125_KNOB_VOLUME);
+    ik_alt_apply(&g_st, IK125_KNOB_VOLUME, t, 111u);
+    CHECK(g_st.fx[FX_FILTER].p[0] == 111u && g_st.fx[FX_DELAY].p[0] == 0u,
+          "harmonic tremolo only when delay is unrelated");
+    g_st.fx[FX_DRIVE].model = model_of(FXCAT_DELAY, 1);
+    g_st.fx[FX_DRIVE].p[0] = 70u;
+    t = ik_alt_target(&g_st, IK125_KNOB_VOLUME);
+    CHECK(t.cc == 111u, "pickup follows the playing tremolo");
+    ik_alt_apply(&g_st, IK125_KNOB_VOLUME, t, 127u);
+    CHECK(g_st.fx[FX_DRIVE].p[0] == 0u && g_st.fx[FX_FILTER].p[0] == 127u, "reassigned ping-pong joins speed");
+}
 
 static void a_new_type_starts_from_its_own_defaults_and_the_old_one_is_remembered(void) {
     fresh();
@@ -440,6 +537,10 @@ static void a_controller_sets_what_the_type_has(void) {
 }
 
 int main(void) {
+    pedal_alt_preserves_other_knob_jobs();
+    pedal_alt_reverb_mix();
+    pedal_alt_controls_share_speed_not_amount();
+    pedal_alt_respects_reassigned_blocks();
     a_new_type_starts_from_its_own_defaults_and_the_old_one_is_remembered();
     the_same_type_is_no_switch_and_feedbacker_hold_is_a_mode();
     the_preset_holds_two_delays_reverbs_pitches_mod1s_and_two_rotaries();

@@ -878,7 +878,9 @@ pub fn show(
             }
 
             // ── STEP 1: Test Firmware in RAM ──────────────────────────────────
-            let s1_tone = if fw_ready_v24 || fw_newer {
+            let local_ram = cfg!(feature = "custom-pedal-ram") && is_pedal;
+            let s1_ready = if local_ram { tonex.has_custom_panel() } else { fw_ready_v24 };
+            let s1_tone = if s1_ready || fw_newer {
                 CardTone::Done
             } else if needs_v24_update {
                 CardTone::ActiveWarn
@@ -887,7 +889,7 @@ pub fn show(
             };
             let s1_can_click = !busy && !is_ble && !asking && (fw.sdp_present || connected || fw.stock.is_some());
             step_card(ui, s1_tone, |ui| {
-                let (badge, badge_col) = if fw_ready_v24 {
+                let (badge, badge_col) = if s1_ready {
                     ("READY", theme::OK)
                 } else if fw_newer {
                     ("NEWER ON PEDAL", theme::OK)
@@ -898,7 +900,9 @@ pub fn show(
                 };
                 step_header(ui, "1", s1_tone, "Test Firmware in RAM", theme::TEXT, badge, badge_col);
 
-                let s1_desc = if ram_only && !is_pedal {
+                let s1_desc = if local_ram {
+                    "Custom RAM build: ALT effects, IR Reverb and USB input 3. Reloading clears temporary edits and impulses. Step 3 uses the release firmware, not this build."
+                } else if ram_only && !is_pedal {
                     "This test build runs in RAM only. Nothing is written to the pedal: unplugging it brings back the firmware installed on it."
                 } else if ram_only {
                     "Runs in RAM only, the only way OpenRig runs on the ToneX Pedal for now. Nothing is written to it: unplugging its power brings back IK's firmware and presets."
@@ -911,7 +915,9 @@ pub fn show(
                 };
                 ui.add(egui::Label::new(RichText::new(s1_desc).size(11.5).color(theme::MUTED)).wrap());
 
-                let btn_label = if prog.running {
+                let btn_label = if local_ram && !prog.running && !reconnecting && s1_can_click {
+                    if s1_ready { "Reload custom firmware in RAM".into() } else { "Load custom firmware in RAM".into() }
+                } else if prog.running {
                     format!("Booting {fw_label} to RAM…")
                 } else if reconnecting {
                     "Connecting over USB…".to_string()

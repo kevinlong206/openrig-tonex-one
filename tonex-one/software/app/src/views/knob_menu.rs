@@ -28,6 +28,7 @@ struct Published {
     models: [u8; FX_NUM_BLOCKS],
     /// Firmware v1.3.10+ drives a reassigned Main knob. Unknown (no pedal yet) stays open.
     main_knob: bool,
+    custom_panel: bool,
     fw_label: String,
     fw_ver: Option<(u8, u8, u8)>,
 }
@@ -69,6 +70,7 @@ pub fn publish(ctx: &egui::Context, tonex: &TonexManager) {
         global_users: tonex.global_knob_users(),
         models,
         main_knob: main_knob_supported(tonex.fw_ver),
+        custom_panel: tonex.has_custom_panel(),
         fw_label: tonex.fw_version_label().unwrap_or_else(|| "an older version".into()),
         fw_ver: tonex.fw_ver,
     });
@@ -138,6 +140,9 @@ const UI_KNOB_ORDER: [usize; 4] = [3, 0, 1, 2];
 /// A knob's built-in job in this preset: on a multi-band EQ (3-band parametric, 10-band graphic /
 /// parametric) the Main-layer Bass / Mid / Treble drive the EQ's bands (Firmware v1.3.7+).
 fn builtin_job(p: &Published, layer: usize, knob: usize) -> String {
+    if p.custom_panel && layer == 1 {
+        return ["Tremolo mix", "Chorus mix", "Ping-pong mix", "Delay + tremolo speed"][knob].into();
+    }
     let sub = pod_midi::tonex::fx_sub_model(FX_EQ, p.models[FX_EQ]);
     if layer == 0 && knob < 3 && (4..=6).contains(&sub) {
         let part = ["low", "mid", "high"][knob];
@@ -146,7 +151,20 @@ fn builtin_job(p: &Published, layer: usize, knob: usize) -> String {
     pod_midi::tonex::knob_builtin_job(layer, knob, p.fw_ver).to_string()
 }
 
-fn knob_label(layer: usize, knob: usize) -> String {
+fn knob_name(p: &Published, layer: usize, knob: usize) -> &'static str {
+    if p.custom_panel && layer == 1 {
+        ["Compressor", "Noise Gate", "Presence", "Depth"][knob]
+    } else if p.custom_panel && knob == 3 {
+        "Volume"
+    } else {
+        KNOB_NAMES[knob]
+    }
+}
+
+fn knob_label(p: &Published, layer: usize, knob: usize) -> String {
+    if p.custom_panel {
+        return format!("{} {}", KNOB_LAYER_NAMES[layer], knob_name(p, layer, knob));
+    }
     if layer == 0 && knob == 3 {
         "Main knob".to_string()
     } else {
@@ -168,12 +186,13 @@ pub fn badge(ui: &mut egui::Ui, block: usize, pidx: usize, label: &str) {
     let t = TonexKnobTarget { block: block as u8, pidx: pidx as u8 };
     note_name(ui.ctx(), t, label);
     let Some((l, k)) = p.map.knob_of(t) else { return };
-    let on_pedal = if l == 0 && k == 3 {
+    let on_pedal = if !p.custom_panel && l == 0 && k == 3 {
         "the Main knob".to_string()
     } else {
-        format!("the {} knob", knob_label(l, k))
+        format!("the {} knob", knob_label(&p, l, k))
     };
-    ui.label(RichText::new(knob_badge(l, k)).size(10.5).strong().color(theme::CYAN))
+    let badge = if p.custom_panel { knob_label(&p, l, k) } else { knob_badge(l, k) };
+    ui.label(RichText::new(badge).size(10.5).strong().color(theme::CYAN))
         .on_hover_text(format!(
             "On the pedal, {on_pedal} controls this setting in this preset (instead of {}).",
             builtin_job(&p, l, k)
@@ -210,9 +229,9 @@ pub fn menu_section(ui: &mut egui::Ui, block: usize, pidx: usize, label: &str, o
             for &knob in &UI_KNOB_ORDER {
                 let here = p.map.layers[layer][knob] == Some(t);
                 let text = if here {
-                    format!("{} knob: controls this", KNOB_NAMES[knob])
+                    format!("{} knob: controls this", knob_name(&p, layer, knob))
                 } else {
-                    format!("{} knob: replaces {}", KNOB_NAMES[knob], knob_job(ui.ctx(), &p, layer, knob))
+                    format!("{} knob: replaces {}", knob_name(&p, layer, knob), knob_job(ui.ctx(), &p, layer, knob))
                 };
                 let offered = p.main_knob || knob != 3;
                 let row = ui.add_enabled(offered, egui::SelectableLabel::new(here, text));
@@ -231,7 +250,7 @@ pub fn menu_section(ui: &mut egui::Ui, block: usize, pidx: usize, label: &str, o
             let remove_lbl = if l == 0 && k == 3 {
                 format!("Remove from Main knob (back to {})", builtin_job(&p, l, k))
             } else {
-                format!("Remove from {} knob (back to {})", knob_label(l, k), builtin_job(&p, l, k))
+                format!("Remove from {} knob (back to {})", knob_label(&p, l, k), builtin_job(&p, l, k))
             };
             if ui.button(remove_lbl).clicked() {
                 out.push(Intent::Tonex(TonexIntent::SetKnob { layer: l, knob: k, target: None }));
@@ -250,7 +269,7 @@ pub fn attach(ui: &mut egui::Ui, resp: &egui::Response, block: usize, pidx: usiz
 /// Toolbar button that opens the Pedal knobs drawer (next to Footswitch).
 pub fn toolbar_button(ui: &mut egui::Ui, tonex: &mut TonexManager) {
     let arrow = if tonex.show_knob_drawer { "▴" } else { "▾" };
-    let hover = "What the pedal's Main / Bass / Mid / Treble knobs control in this preset, on the Main and ALT layers";
+    let hover = "What the pedal's assignable knobs control in this preset, on the Main and ALT layers";
     let unsaved = super::unsaved::knobs_changed(ui.ctx());
     let mode_txt = if tonex.knob_pickup {
         format!("{} · Pickup", tonex.knob_mode.label())
@@ -304,6 +323,7 @@ pub(super) fn default_param_labels_for(eff_blk: usize, sub: u8) -> [&'static str
         (FX_DYNEQ, FXEXT_LOFI_REVERB) => ["Decay", "Warp", "Crush", "Mix"],
         (FX_DYNEQ, FXEXT_RESONATOR) => ["Decay", "Root Note", "Damping", "Mix"],
         (FX_DYNEQ, FXEXT_FB_LOOPER) => ["Feedback", "Loop Time", "Filter / Drive", "Mix"],
+        (FX_DYNEQ, pod_midi::tonex::FXEXT_CONV_REVERB) => ["Pre-delay", "Tone", "Level", "Mix"],
         _ => default_param_labels(eff_blk),
     }
 }
@@ -355,7 +375,11 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
         ui.label(RichText::new("Pedal knobs (this preset):").size(12.0).color(theme::MUTED));
         let mut mode = tonex.knob_mode;
         openrig_core::widgets::choice(ui, &mut mode, KnobMode::Factory, "Factory")
-            .on_hover_text("Usual jobs: Main (Volume) / Bass / Mid / Treble, and on ALT: Amp gain / Gate / Compressor / Reverb mix, as printed on the pedal (firmware v1.3.43+; before: Delay mix on ALT Mid)");
+            .on_hover_text(if p.custom_panel {
+                "ALT: Reverb mix, tremolo mix, chorus mix, ping-pong mix, shared speed. Turn Depth clockwise for faster tremolo and shorter delay."
+            } else {
+                "Usual jobs: Main (Volume) / Bass / Mid / Treble, and on ALT: Amp gain / Gate / Compressor / Reverb mix, as printed on the pedal (firmware v1.3.43+; before: Delay mix on ALT Mid)"
+            });
         openrig_core::widgets::choice(ui, &mut mode, KnobMode::Global, "Global")
             .on_hover_text(format!("The same knobs for every preset set to Global ({} in this setlist)", p.global_users));
         openrig_core::widgets::choice(ui, &mut mode, KnobMode::Custom, "Custom")
@@ -396,7 +420,7 @@ pub fn drawer(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
     egui::Grid::new("tonex_knob_drawer").num_columns(4).spacing([14.0, 4.0]).show(ui, |ui| {
         for &knob in &UI_KNOB_ORDER {
             for layer in 0..2 {
-                ui.label(RichText::new(knob_label(layer, knob)).size(11.5).color(theme::MUTED));
+                ui.label(RichText::new(knob_label(&p, layer, knob)).size(11.5).color(theme::MUTED));
                 let cur_target = p.map.layers[layer][knob];
                 let offered = p.main_knob || knob != 3;
                 let btn_text = match cur_target {

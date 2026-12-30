@@ -237,6 +237,9 @@ COLD_TEXT int  preset_store_flash_valid(void);
 
 /* Valid-slot helpers. */
 COLD_TEXT int  preset_store_slot_valid(int slot);
+#if defined(TONEX_PEDAL_IK129) || defined(HOST_TEST)
+COLD_TEXT int preset_store_step_nam1(int slot, int delta);
+#endif
 COLD_TEXT void preset_store_valid_slot_bits(uint32_t out[PS_MASK_WORDS]);
 COLD_TEXT const preset_store_v2_hdr_t *preset_store_header(void);
 

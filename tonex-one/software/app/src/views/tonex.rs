@@ -67,6 +67,40 @@ const PALETTE_COLORS: [Color32; 8] = [
 
 struct DraggedTonexSlot(u8);
 
+fn ir_reverb_controls(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Intent>) {
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(tonex.can_upload_reverb(), egui::Button::new("Load reverb WAV..."))
+            .on_disabled_hover_text("Connect the custom firmware over USB and finish other transfers first.")
+            .clicked()
+        {
+            out.push(Intent::Tonex(TonexIntent::PickReverbIr));
+        }
+        if tonex.reverb_uploading() {
+            ui.spinner();
+            ui.label("Loading impulse into pedal RAM...");
+        } else if let Some(s) = tonex.reverb_status {
+            if s.state == 3 {
+                let name = tonex.reverb_name.as_deref().unwrap_or("Impulse ready");
+                let layout = if s.channels == 2 { "stereo" } else { "mono" };
+                let title = if s.selected > 0 { format!("Favorite {}/{}", s.selected, s.count) } else { name.to_owned() };
+                ui.label(format!("{title} ({:.2} s, {layout})", s.frames as f32 / 48_000.0));
+            } else {
+                ui.label(match s.state {
+                    0 => "No impulse loaded (dry signal)",
+                    1 => "Incomplete upload - reload the WAV",
+                    2 => "Preparing impulse...",
+                    _ => "Reverb memory unavailable",
+                });
+            }
+        }
+    });
+    ui.small(if tonex.reverb_status.is_some_and(|s| s.count > 0) {
+        "ALT + MODEL cycles the shared IR favorites in pedal RAM."
+    } else {
+        "One impulse shared by all presets. Reload after power-off."
+    });
+}
+
 pub(super) fn block_meta(blk: usize) -> (&'static str, &'static str, Color32) {
     match blk {
         FX_GATE   => ("DYNAMICS", "Noise Gate",     Color32::from_rgb(220, 175, 70)),
@@ -201,20 +235,52 @@ fn model_chips<'a>(
 
 const TYPE_UNSAVED_HOVER: &str = "Unsaved changes in this type";
 
+pub(super) const IR_REVERB_LABELS: [&str; 4] = ["Pre-delay", "Tone", "Level", "Mix"];
+
+fn extended_models(tonex: &TonexManager) -> &'static [&'static str] {
+    if !tonex.supports_v16() {
+        &tm::EXT_MODELS[..1]
+    } else if !tonex.supports_ir_reverb() {
+        &tm::EXT_MODELS[..pod_midi::tonex::FXEXT_CONV_REVERB as usize]
+    } else {
+        &tm::EXT_MODELS
+    }
+}
+
+const EXT_REVERBS: [u8; 3] = [
+    pod_midi::tonex::FXEXT_AW_GALACTIC,
+    pod_midi::tonex::FXEXT_LOFI_REVERB,
+    pod_midi::tonex::FXEXT_CONV_REVERB,
+];
+
 /// Category accent color, mapping extended reverb models under `FX_DYNEQ` to the Reverb color.
 fn block_accent_color(eff_blk: usize, sub_m: u8) -> Color32 {
-    if eff_blk == FX_DYNEQ
-        && matches!(
-            sub_m,
-            pod_midi::tonex::FXEXT_AW_GALACTIC | pod_midi::tonex::FXEXT_LOFI_REVERB
-        )
-    {
+    if eff_blk == FX_DYNEQ && EXT_REVERBS.contains(&sub_m) {
         return block_meta(FX_REVERB).2;
     }
     block_meta(eff_blk).2
 }
 
-/// Unified 2-group Reverb picker spanning classic `FX_REVERB` models and v1.6 extended reverbs.
+pub(super) fn model_meta(blk: usize, model: u8) -> (&'static str, &'static str, Color32) {
+    let eff = fx_effective_block(blk, model);
+    if eff != FX_DYNEQ {
+        return block_meta(eff);
+    }
+    let sub = fx_sub_model(blk, model);
+    let short = match sub {
+        pod_midi::tonex::FXEXT_AW_GALACTIC => "GALACTIC",
+        pod_midi::tonex::FXEXT_AW_CYBERCITY => "CYBERCITY",
+        pod_midi::tonex::FXEXT_LOFI_DELAY => "LOFI DLY",
+        pod_midi::tonex::FXEXT_LOFI_REVERB => "LOFI REV",
+        pod_midi::tonex::FXEXT_RESONATOR => "RESONATOR",
+        pod_midi::tonex::FXEXT_FB_LOOPER => "FB LOOP",
+        pod_midi::tonex::FXEXT_CONV_REVERB => "IR REV",
+        _ => "DYN EQ",
+    };
+    (short, tm::EXT_MODELS[sub as usize], block_accent_color(eff, sub))
+}
+
+/// Unified picker spanning classic `FX_REVERB` models and extended reverbs.
 fn unified_reverb_picker(
     ui: &mut egui::Ui,
     tonex: &TonexManager,
@@ -223,65 +289,20 @@ fn unified_reverb_picker(
     sub_m: u8,
     out: &mut Vec<Intent>,
 ) {
-    let draw_group = |ui: &mut egui::Ui,
-                      group_lbl: &str,
-                      target_eff: usize,
-                      items: &[(u8, &str)],
-                      out: &mut Vec<Intent>| {
+    let active = |target| if eff_blk == target { sub_m } else { u8::MAX };
+    ui.horizontal_wrapped(|ui| {
+        inline_label(ui, RichText::new("Classic & Studio:").size(11.5).color(theme::MUTED));
+        let classic = tm::REVERB_MODELS.into_iter().enumerate().map(|(i, name)| (i as u8, name));
+        model_chips(ui, blk, FX_REVERB, active(FX_REVERB), classic, out);
+    });
+    let models = extended_models(tonex);
+    if models.len() > 1 {
         ui.horizontal_wrapped(|ui| {
-            inline_label(ui, RichText::new(group_lbl).size(11.5).color(theme::MUTED));
-            let active_sub = if eff_blk == target_eff { sub_m } else { u8::MAX };
-            let mut m = active_sub;
-            for &(sub, nm) in items {
-                let model = fx_encode_model(blk, target_eff, sub);
-                let selected = sub == active_sub;
-                let is_dirty = unsaved::type_unsaved(ui.ctx(), blk, model);
-                let label: egui::WidgetText = if is_dirty && !selected {
-                    RichText::new(nm).color(rig::unsaved::UNSAVED).into()
-                } else {
-                    nm.into()
-                };
-                let resp = chip_value(ui, &mut m, sub, label, theme::CYAN);
-                if is_dirty {
-                    let dot_col = if selected {
-                        Color32::from_rgb(255, 160, 160)
-                    } else {
-                        rig::unsaved::UNSAVED
-                    };
-                    ui.painter().circle_filled(
-                        egui::pos2(resp.rect.right() - 6.0, resp.rect.top() + 6.0),
-                        2.5,
-                        dot_col,
-                    );
-                }
-                let resp = if is_dirty {
-                    resp.on_hover_text(TYPE_UNSAVED_HOVER)
-                } else {
-                    resp
-                };
-                type_mapping_menu(ui, &resp, blk, model, out);
-            }
-            if m != active_sub && m != u8::MAX {
-                out.push(Intent::Tonex(TonexIntent::SetFxModel {
-                    block: blk,
-                    model: fx_encode_model(blk, target_eff, m),
-                }));
-            }
+            inline_label(ui, RichText::new("Extended:").size(11.5).color(theme::MUTED));
+            let reverbs = EXT_REVERBS.into_iter()
+                .filter_map(|sub| models.get(sub as usize).map(|&name| (sub, name)));
+            model_chips(ui, blk, FX_DYNEQ, active(FX_DYNEQ), reverbs, out);
         });
-    };
-
-    let classic: Vec<(u8, &str)> = tm::REVERB_MODELS
-        .iter()
-        .enumerate()
-        .map(|(i, &nm)| (i as u8, nm))
-        .collect();
-    draw_group(ui, "Classic & Studio:", FX_REVERB, &classic, out);
-    if tonex.supports_v16() {
-        const EXT_REVERBS: [(u8, &str); 2] = [
-            (pod_midi::tonex::FXEXT_AW_GALACTIC, "Airwindows Galactic"),
-            (pod_midi::tonex::FXEXT_LOFI_REVERB, "Lo-Fi Reverb"),
-        ];
-        draw_group(ui, "Extended (v1.6):", FX_DYNEQ, &EXT_REVERBS, out);
     }
 }
 
@@ -2540,23 +2561,7 @@ fn flow_view(tonex: &TonexManager, in_peak: f32, out_peak: f32, in_active: bool,
         .map(|&b| {
             let blk = b as usize;
             let fb = tonex.fx[blk];
-            let eff_blk = fx_effective_block(blk, fb.model);
-            let sub_m = fx_sub_model(blk, fb.model);
-            let (base_cat, _, _) = block_meta(eff_blk);
-            let color = block_accent_color(eff_blk, sub_m);
-            let cat = if eff_blk == FX_DYNEQ {
-                match sub_m {
-                    pod_midi::tonex::FXEXT_AW_GALACTIC => "GALACTIC",
-                    pod_midi::tonex::FXEXT_AW_CYBERCITY => "CYBERCITY",
-                    pod_midi::tonex::FXEXT_LOFI_DELAY => "LOFI DLY",
-                    pod_midi::tonex::FXEXT_LOFI_REVERB => "LOFI REV",
-                    pod_midi::tonex::FXEXT_RESONATOR => "RESONATOR",
-                    pod_midi::tonex::FXEXT_FB_LOOPER => "FB LOOP",
-                    _ => base_cat,
-                }
-            } else {
-                base_cat
-            };
+            let (cat, _, color) = model_meta(blk, fb.model);
             let has_capture = match blk {
                 FX_NAM1 => fb.model >= 1 || tonex.nam1_ready,
                 FX_NAM2 => fb.model >= 1 || tonex.nam2_ready,
@@ -2812,7 +2817,7 @@ impl FlowHost for TonexFlow<'_, '_> {
         let t = self.tonex;
         let is_empty = t.empty_blocks.get(blk).copied().unwrap_or(false);
         let eff_blk = fx_effective_block(blk, t.fx[blk].model);
-        let (_, name, _) = block_meta(eff_blk);
+        let (_, name, _) = model_meta(blk, t.fx[blk].model);
         BlockActions {
             copy_name: (!is_empty).then(|| name.to_string()),
             paste: t.copied_fx.as_ref().filter(|c| c.can_paste_onto(blk)).map(|c| c.label.clone()),
@@ -3368,7 +3373,7 @@ fn show_pb_focus_picker(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<I
             continue;
         }
         let fb = tonex.fx[blk];
-        let (short_cat, full_name, color) = block_meta(fx_effective_block(blk, fb.model));
+        let (short_cat, full_name, color) = model_meta(blk, fb.model);
         let is_focused = blk == focus_blk;
         let dot = if fb.enabled { "●" } else { "○" };
         let txt = RichText::new(format!("{dot} {short_cat}")).size(11.0);
@@ -4058,6 +4063,14 @@ fn input_inspector_card(
                 inline_label(ui, RichText::new("DI Riff Looper:").strong().size(12.0).color(theme::TEXT));
 
                 let is_rec = matches!(di.mode, LooperMode::Armed | LooperMode::Recording);
+                if is_rec && is_pedal {
+                    let source = match di.input {
+                        Some(crate::di_looper::DiInput::DedicatedThird) => "USB input 3 · Dry DI",
+                        Some(crate::di_looper::DiInput::SplitRight) => "USB input 2 · L=Wet / R=Dry",
+                        None => "Checking USB inputs…",
+                    };
+                    inline_label(ui, RichText::new(source).size(11.0).color(theme::CYAN));
+                }
                 let rec_lbl = match di.mode {
                     LooperMode::Armed => "■ Cancel Arm",
                     LooperMode::Recording => "■ Stop & Loop",
@@ -4888,7 +4901,12 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
             let own = tonex_out::is_own(tonex.route_mode, o);
             openrig_core::widgets::form_row(ui, label_w, name, |ui| {
                 for &m in OutMode::choices(o) {
-                    let tip = format!("{hint}. {}", m.hint(o));
+                    let detail = if o == Output::Usb && m == OutMode::Off && tonex.has_custom_panel() {
+                        "Mute inputs 1–2. On High-Speed USB, dry DI remains available on input 3"
+                    } else {
+                        m.hint(o)
+                    };
+                    let tip = format!("{hint}. {detail}");
                     if openrig_core::widgets::choice_chip(ui, cur == m, m.label(), theme::CYAN)
                         .on_hover_text(tip)
                         .clicked()
@@ -4898,6 +4916,18 @@ fn show_output_modes(ui: &mut egui::Ui, tonex: &TonexManager, out: &mut Vec<Inte
                     }
                 }
             });
+            if o == Output::Usb && tonex.has_custom_panel() {
+                let note = match tonex.usb_audio.map(|r| r.link) {
+                    Some(pod_midi::tonex::UsbLink::Uac2) =>
+                        "Routing affects USB inputs 1–2 only. Record dry DI on input 3 without changing the stereo mix.",
+                    Some(pod_midi::tonex::UsbLink::Uac1) =>
+                        "Two USB inputs: the DI looper temporarily uses L=Wet / R=Dry. Use High-Speed USB for dry input 3.",
+                    _ => "High-Speed USB adds dry DI on input 3, independent of inputs 1–2.",
+                };
+                openrig_core::widgets::form_row(ui, label_w, "", |ui| {
+                    ui.label(RichText::new(note).size(11.0).color(theme::MUTED));
+                });
+            }
             let apply = APPLY[if o == Output::Usb { 0 } else { 1 }];
             openrig_core::widgets::form_row(ui, label_w, "", |ui| {
                 let h = ui.spacing().interact_size.y;
@@ -5050,15 +5080,7 @@ pub(super) fn block_subtitle(tonex: &TonexManager, blk: usize) -> String {
             let h = ["Fundamental", "Octave", "Oct + 5th", "2 Octaves"][(sub_m & 3) as usize];
             if sub_m & FEEDBACK_HOLD != 0 { format!("{h} · Hold") } else { h.into() }
         }
-        FX_DYNEQ => match sub_m {
-            pod_midi::tonex::FXEXT_AW_GALACTIC => "Airwindows Galactic".into(),
-            pod_midi::tonex::FXEXT_AW_CYBERCITY => "Airwindows kCyberCity".into(),
-            pod_midi::tonex::FXEXT_LOFI_DELAY => "Lo-Fi / Glitch Delay".into(),
-            pod_midi::tonex::FXEXT_LOFI_REVERB => "Lo-Fi Reverb".into(),
-            pod_midi::tonex::FXEXT_RESONATOR => "String Resonator".into(),
-            pod_midi::tonex::FXEXT_FB_LOOPER => "FX Feedback Looper".into(),
-            _ => "Dynamic EQ".into(),
-        },
+        FX_DYNEQ => tm::EXT_MODELS[sub_m as usize].into(),
         FX_NAM1 => {
             if fb.model >= 1 {
                 amp_short_name(fb.model).to_string()
@@ -6033,22 +6055,10 @@ fn block_inspector_card(
                     );
                 }
                 FX_DYNEQ => {
-                    let v16 = tonex.supports_v16();
-                    let ext_models = if v16 { &tm::EXT_MODELS[..] } else { &tm::EXT_MODELS[..1] };
-                    let shown_sub = if v16 { sub_m.min(6) } else { 0 };
-                    if matches!(
-                        sub_m,
-                        pod_midi::tonex::FXEXT_AW_GALACTIC | pod_midi::tonex::FXEXT_LOFI_REVERB
-                    ) {
+                    let ext_models = extended_models(tonex);
+                    if EXT_REVERBS.contains(&sub_m) {
                         unified_reverb_picker(ui, tonex, blk, eff_blk, sub_m, out);
-                        if v16 {
-                            const OTHER_EXT: [u8; 5] = [
-                                pod_midi::tonex::FXEXT_DYNEQ,
-                                pod_midi::tonex::FXEXT_AW_CYBERCITY,
-                                pod_midi::tonex::FXEXT_LOFI_DELAY,
-                                pod_midi::tonex::FXEXT_RESONATOR,
-                                pod_midi::tonex::FXEXT_FB_LOOPER,
-                            ];
+                        if ext_models.len() > 1 {
                             ui.horizontal_wrapped(|ui| {
                                 inline_label(ui, RichText::new("Extended FX:").size(11.5).color(theme::MUTED));
                                 model_chips(
@@ -6056,15 +6066,15 @@ fn block_inspector_card(
                                     blk,
                                     eff_blk,
                                     sub_m,
-                                    OTHER_EXT
-                                        .iter()
-                                        .filter_map(|&s| ext_models.get(s as usize).map(|&nm| (s, nm))),
+                                    ext_models.iter().enumerate()
+                                        .map(|(i, &name)| (i as u8, name))
+                                        .filter(|(sub, _)| !EXT_REVERBS.contains(sub)),
                                     out,
                                 );
                             });
                         }
                     } else {
-                        model_picker(ui, blk, eff_blk, "Effect:", shown_sub, ext_models, out);
+                        model_picker(ui, blk, eff_blk, "Effect:", sub_m, ext_models, out);
                     }
                     match sub_m {
                         pod_midi::tonex::FXEXT_AW_GALACTIC => {
@@ -6149,6 +6159,15 @@ fn block_inspector_card(
                                 "Use logarithmic wet/dry mix taper (#95)",
                                 out,
                             );
+                            v16_out_vol_row(ui, tonex, blk, out);
+                        }
+                        pod_midi::tonex::FXEXT_CONV_REVERB => {
+                            ir_reverb_controls(ui, tonex, out);
+                            let defaults = pod_midi::tonex::ext_circuit_defaults(sub_m);
+                            for (i, label) in IR_REVERB_LABELS.into_iter().enumerate() {
+                                fx_slider_limited(ui, blk, i, label, fb.p[i], 127, Some(defaults[i]),
+                                    |v| format_fx_param(tonex, blk, i, v), out);
+                            }
                             v16_out_vol_row(ui, tonex, blk, out);
                         }
                         pod_midi::tonex::FXEXT_RESONATOR => {
@@ -6838,7 +6857,7 @@ fn block_inspector_card(
                         }
                     };
                     let limit = tonex.delay_time_limit(blk);
-                    fx_slider_limited(ui, blk, 0, "Time", fb.p[0], limit.map_or(127, |(m, _)| m), move |v| format!("{:.0} ms", ms(v)), out);
+                    fx_slider_limited(ui, blk, 0, "Time", fb.p[0], limit.map_or(127, |(m, _)| m), None, move |v| format!("{:.0} ms", ms(v)), out);
                     if let Some((max, other)) = limit.filter(|&(m, _)| m < 127) {
                         use pod_midi::tonex::{delay_need_samples, delay_plays_ms, delay_split};
                         let o_sub = fx_sub_model(other, tonex.fx[other].model);
@@ -7474,7 +7493,7 @@ pub(super) fn fx_slider(
     fmt: impl Fn(u8) -> String,
     out: &mut Vec<Intent>,
 ) {
-    fx_slider_limited(ui, block, pidx, label, value, 127, fmt, out);
+    fx_slider_limited(ui, block, pidx, label, value, 127, None, fmt, out);
 }
 
 /// [`fx_slider`] on its full scale that can't go past `limit` (e.g. a delay's Time while another
@@ -7488,16 +7507,17 @@ fn fx_slider_limited(
     label: &str,
     value: u8,
     limit: u8,
+    model_default: Option<u8>,
     fmt: impl Fn(u8) -> String,
     out: &mut Vec<Intent>,
 ) {
     let mut v = value;
     let saved = unsaved::saved_param(ui.ctx(), block, pidx, value);
-    let def_v = pod_midi::tonex::default_fx_blocks()
+    let def_v = model_default.unwrap_or_else(|| pod_midi::tonex::default_fx_blocks()
         .get(block)
         .and_then(|b| b.p.get(pidx))
         .copied()
-        .unwrap_or(64);
+        .unwrap_or(64));
     let fx_target = Target::TonexFxParam { block, pidx };
     let narrow = ui.available_width() < 430.0;
     if narrow {
@@ -7865,6 +7885,10 @@ pub(super) fn format_fx_param(tonex: &TonexManager, blk: usize, pidx: usize, v: 
                 if v <= 42 { "Crush".into() } else if v <= 84 { "Pitch".into() } else { "Stutter".into() }
             }
             (pod_midi::tonex::FXEXT_LOFI_REVERB, 0) => format!("{:.2} s", 0.4 + v as f32 * (9.6 / 127.0)),
+            (pod_midi::tonex::FXEXT_CONV_REVERB, 0) => format!("{:.0} ms", v as f32 * (250.0 / 127.0)),
+            (pod_midi::tonex::FXEXT_CONV_REVERB, 1) if v == 127 => "Off".into(),
+            (pod_midi::tonex::FXEXT_CONV_REVERB, 1) => format!("{:.2} kHz", 20.0_f32.powf(v as f32 / 127.0)),
+            (pod_midi::tonex::FXEXT_CONV_REVERB, 2) => centered_12db_fmt(v),
             (pod_midi::tonex::FXEXT_RESONATOR, 1) => {
                 const NOTES: [&str; 24] = [
                     "C2", "C#2", "D2", "D#2", "E2", "F2", "F#2", "G2", "G#2", "A2", "A#2", "B2",
@@ -9073,6 +9097,47 @@ mod tests {
     }
 
     #[test]
+    fn ir_reverb_picker_switches_from_shimmer_plate_with_the_same_sub_number() {
+        let ctx = egui::Context::default();
+        let tonex = TonexManager::new(ctx.clone());
+        let mut out = Vec::new();
+        let mut draw = |events| ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                unified_reverb_picker(ui, &tonex, FX_REVERB, FX_REVERB, 7, &mut out);
+            });
+        });
+        let pos = draw(vec![]).shapes.into_iter().find_map(|s| match s.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("IR Reverb") => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("IR Reverb chip");
+        for pressed in [true, false] {
+            let _ = draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        assert!(matches!(out.as_slice(), [Intent::Tonex(TonexIntent::SetFxModel { block: FX_REVERB, model: 127 })]));
+    }
+
+    #[test]
+    fn ir_reverb_picker_and_stage_use_the_convolution_model() {
+        let mut tonex = TonexManager::new(egui::Context::default());
+        let sub = pod_midi::tonex::FXEXT_CONV_REVERB;
+        let block = FX_MOD2;
+        let model = fx_encode_model(block, FX_DYNEQ, sub);
+        tonex.fx[block].model = model;
+        assert!(EXT_REVERBS.contains(&sub));
+        assert_eq!(extended_models(&tonex)[sub as usize], block_subtitle(&tonex, block));
+        assert_eq!(model_meta(block, model), ("IR REV", "IR Reverb (Convolution)", block_meta(FX_REVERB).2));
+        let fmt = |idx, v| format_fx_param(&tonex, block, idx, v);
+        assert_eq!(fmt(0, 127), "250 ms");
+        assert_eq!(fmt(1, 0), "1.00 kHz");
+        assert_eq!(fmt(1, 127), "Off");
+        assert_eq!(fmt(2, 64), "0.0 dB");
+        assert_eq!(fmt(2, 127), "+12.0 dB");
+        assert_eq!(fmt(3, 127), "100%");
+    }
+
+    #[test]
     fn portrait_360dp_all_edit_panels_fit_viewport() {
         let screen_w = 360.0_f32;
         let screen_h = 780.0_f32;
@@ -9139,21 +9204,8 @@ mod tests {
                 sub,
             ));
         }
-        for sub in 0u8..=6 {
-            cases.push((
-                match sub {
-                    0 => "Ext DynEQ",
-                    1 => "Ext sub 1",
-                    2 => "Ext sub 2",
-                    3 => "Ext sub 3",
-                    4 => "Ext sub 4",
-                    5 => "Ext sub 5",
-                    _ => "Ext sub 6",
-                },
-                FX_MOD2,
-                FX_DYNEQ,
-                sub,
-            ));
+        for (sub, name) in tm::EXT_MODELS.into_iter().enumerate() {
+            cases.push((name, FX_MOD2, FX_DYNEQ, sub as u8));
         }
 
         let mut overflows = Vec::new();

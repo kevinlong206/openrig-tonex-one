@@ -253,6 +253,35 @@ COLD_TEXT int preset_store_slot_valid(int slot) {
     return g_ps.slots[slot].base.valid == PS_SLOT_VALID_MAGIC;
 }
 
+#if defined(TONEX_PEDAL_IK129) || defined(HOST_TEST)
+COLD_TEXT int preset_store_step_nam1(int slot, int delta) {
+    if (!delta || !preset_store_slot_valid(slot)) return 0;
+    preset_slot_t *s = &g_ps.slots[slot].base;
+    uint8_t ids[DSP_CAP_POOL_SIZE];
+    int count = 0, pos = -1;
+    for (int i = 0; i < DSP_CAP_POOL_SIZE; i++) {
+        if (g_ps.caps[i].valid != PS_CAP_VALID_MAGIC) continue;
+        /* Factory presets and cloned slots can give identical weights different names. */
+        const float *weights = g_ps.caps[i].weights;
+        int j = 0;
+        for (; j < count; j++) {
+            const float *other = g_ps.caps[ids[j]].weights;
+            if (weights[0] == other[0] &&
+                memcmp(weights, other, sizeof(g_ps.caps[i].weights)) == 0) break;
+        }
+        if (i == s->nam1_cap_idx) pos = j;
+        if (j == count) ids[count++] = (uint8_t)i;
+    }
+    if (!count) return 0;
+    int start = pos < 0 && delta < 0 ? 0 : pos;
+    int next = (start + delta % count + count) % count;
+    if (next == pos) return 0;
+    s->nam1_cap_idx = ids[next];
+    preset_store_mark_slot_dirty(slot);
+    return 1;
+}
+#endif
+
 COLD_TEXT void preset_store_valid_slot_bits(uint32_t out[PS_MASK_WORDS]) {
     ps_bit_zero(out);
     if (!g_ps.ready) return;

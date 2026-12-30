@@ -5,6 +5,7 @@
 #include "acoustic.h"
 #include "freeze.h"
 #include "fx_v16.h"
+#include "conv_rev.h"
 #include "feedback.h"
 #include "dyneq.h"
 #include "looper.h"
@@ -277,6 +278,9 @@ static uint8_t     g_sw_pending_cab1_ir       __attribute__((section(".dtcm"))) 
 static uint8_t     g_sw_pending_cab2_ir       __attribute__((section(".dtcm"))) = CAB_IR_NONE;
 static uint8_t     g_sw_reload_irs            __attribute__((section(".dtcm"))) = 0u;
 static uint8_t     g_sw_nam_cal               __attribute__((section(".dtcm"))) = 0u; /* the commit sets the NAM levels (nam_cal_live) */
+#ifdef TONEX_PEDAL_IK129
+static uint8_t g_sw_profile_only;
+#endif
 static float      g_aud_out_gain             __attribute__((section(".dtcm"))) = 1.0f;
 static uint16_t   g_aud_preset_flags         __attribute__((section(".dtcm"))) = 0u;
 static uint8_t    g_aud_out_vol[FX_NUM_BLOCKS] __attribute__((section(".dtcm")));
@@ -511,13 +515,16 @@ static float    g_out_lim_g       = 1.0f;
 static uint16_t g_out_lim_hold    = 0u;
 static float    g_meter_lim_min_g = 1.0f;
 
-/* DSP -> USB Audio IN: 24-bit samples (right-justified in int32), 256 stereo frames (5.3 ms; UAC1
+/* DSP -> USB Audio IN: 24-bit samples (right-justified in int32), 256 frames (5.3 ms; UAC1
  * keeps at most 192, UAC2 about 1 ms). Single producer (the DSP) and single consumer (the UAC1
  * poll or the UAC2 interrupt), hence the volatile indices. */
 #define TX_RING_FRAMES 256u
 #define TX_RING_MASK   (TX_RING_FRAMES - 1u)
 static int32_t  g_ring_l[TX_RING_FRAMES] __attribute__((section(".dtcm")));
 static int32_t  g_ring_r[TX_RING_FRAMES] __attribute__((section(".dtcm")));
+#ifdef TONEX_PEDAL_IK129
+static int32_t  g_ring_di[TX_RING_FRAMES] __attribute__((section(".dtcm")));
+#endif
 static volatile uint32_t g_ring_wr = 0;
 static volatile uint32_t g_ring_rd = 0;
 #define TX_FULL_SCALE 8388352.0f /* 2^23 - 256: the same headroom the 16-bit path had (32760) */
@@ -876,6 +883,10 @@ static void init_default_fx_chain(preset_slot_t *s) {
     s->fx[FX_MOD]    = (fx_block_t){ 0, 0, { 28, 52, 48, 24 } }; /* Lush Stereo Chorus */
     s->fx[FX_DELAY]  = (fx_block_t){ 0, 1, { 46, 46, 36, 72 } }; /* Stereo Ping-Pong Delay (~371 ms) */
     s->fx[FX_REVERB] = (fx_block_t){ 0, 0, { 62, 54, 34, 96 } }; /* Wide Stereo Hall Reverb */
+#ifdef TONEX_PEDAL_IK129
+    if (cold_code_ready() && conv_rev_sdram_bytes())
+        s->fx[FX_REVERB] = (fx_block_t){ 1, (FXCAT_EXT << 3) | FXEXT_CONV_REVERB, { 0, 127, 64, 24 } };
+#endif
     s->fx[FX_PITCH]  = (fx_block_t){ 0, 0, { 72, 108, 92, 48 } }; /* Poly Octave Down (-1 Oct) */
     s->fx[FX_FILTER] = (fx_block_t){ 0, 0, { 68, 78, 64, 108 } }; /* Funky Auto-Wah (Env Up) */
     s->fx[FX_MOD2]   = (fx_block_t){ 0, 0, { 34, 72, 64, 56 } }; /* 4-Stage Phaser (Phase 90) */
@@ -1333,7 +1344,8 @@ int dsp_load_raw_weights_unit_ex(int slot, int nam_unit, const float *weights, i
         copy_name(s->name, name);
     }
 
-    uint8_t cap_idx = alloc_cap_idx(slot, nam_unit, DSP_CAP_NONE);
+    /* MODEL can point both amps at the same capture. Uploading one must not replace the other. */
+    uint8_t cap_idx = alloc_cap_idx(slot, nam_unit, nam_unit ? s->nam1_cap_idx : s->nam2_cap_idx);
     if (cap_idx == DSP_CAP_NONE || !CAP_POOL) return 0;
     capture_pool_slot_t *cap = &CAP_POOL[cap_idx];
     int unchanged = (cap->valid == CAP_VALID_MAGIC &&
@@ -1823,6 +1835,12 @@ COLD_TEXT static int commit_step(void) {
         }
         g_dsp.nam1_ready = g_sw_pending_nam1_ready;
         g_dsp.nam2_ready = g_sw_pending_nam2_ready;
+#ifdef TONEX_PEDAL_IK129
+        if (g_sw_profile_only) {
+            g_sw_profile_only = 0u;
+            break; /* Preserve the running chain, including delay and reverb tails. */
+        }
+#endif
         return 0;
     case CS_TONE:
         if (g_sw_reload_irs) {
@@ -2057,9 +2075,16 @@ int dsp_background_step(void) {
         return 1;
     } else if (g_cab_change.units && !sw_old_plays() && cab_change_step()) {
         return 1;
+    } else if (cold_code_ready() && conv_rev_bg_step()) {
+        return 1;
     } else {
         return fx_background_step() || (g_cap_ids && cap_ids_learn_step());
     }
+}
+
+int dsp_idle_step(void) {
+    if (g_sw_state != SW_IDLE || !cold_code_ready()) return 0;
+    return conv_rev_bg_step();
 }
 
 COLD_TEXT static int load_nam_unit_sync(uint8_t eng, uint8_t cap_idx, cap_id_t id) {
@@ -2252,11 +2277,31 @@ int dsp_reload_live_nam_unit(int nam_unit) {
     return 1;
 }
 
+#ifdef TONEX_PEDAL_IK129
+const char *dsp_step_nam1(int delta) {
+    int slot = g_dsp.active_slot;
+    if (!preset_store_slot_valid(slot)) return "NO NAM";
+    preset_slot_t *s = &g_ps_slots[slot].base;
+    if (preset_store_step_nam1(slot, delta)) {
+        /* Never skip the chain commit of a concurrent full preset change. */
+        if (g_hw_clock_seen && (g_sw_state == SW_IDLE || g_sw_state == SW_FADEIN ||
+                                g_sw_state == SW_HOLDZERO)) g_sw_profile_only = 1u;
+        dsp_reload_live_nam_unit(0);
+    }
+    uint8_t idx = s->nam1_cap_idx;
+    if (idx >= DSP_CAP_POOL_SIZE || CAP_POOL[idx].valid != CAP_VALID_MAGIC) return "NO NAM";
+    return CAP_POOL[idx].name[0] ? CAP_POOL[idx].name : "NAM 1";
+}
+#endif
+
 int dsp_select_slot(int slot) {
     if (!g_ps_slots || slot < 0 || slot >= DSP_NUM_SLOTS) return 0;
     preset_slot_t *s = &g_ps_slots[slot].base;
     if (s->valid != SLOT_VALID_MAGIC) return 0;
 
+#ifdef TONEX_PEDAL_IK129
+    g_sw_profile_only = 0u;
+#endif
     late_cancel(); /* this switch plans the engines again */
     g_sw_late[0] = g_sw_late[1] = 0u;
     if (!g_hw_clock_seen) {
@@ -4010,6 +4055,7 @@ void dsp_init(void) {
         for (uint32_t i = 0u; i < CAB_IR_POOL_SIZE; i++) IR_POOL[i].valid = 0;
     }
     fx_init();
+    if (cold_code_ready()) (void)conv_rev_init(); /* IR Reverb spectra: before looper_init takes the rest of SDRAM */
     amp_sim_init();
     cab_ir_init();
     freeze_init();
@@ -4606,6 +4652,7 @@ static __attribute__((noinline)) void run_block_body(uint8_t blk, uint8_t cat, u
             case FXEXT_LOFI_REVERB:  fx_v16_process_lofi_reverb(sidx, bl, br, fb); break;
             case FXEXT_RESONATOR:    fx_v16_process_resonator(sidx, bl, br, fb); break;
             case FXEXT_FB_LOOPER:    fx_v16_process_fb_looper(sidx, bl, br, fb); break;
+            case FXEXT_CONV_REVERB:  conv_rev_process(sidx, bl, br, &fb->set); break;
             default: break;
             }
         }
@@ -4769,7 +4816,10 @@ static void merge_paths(const split_cfg_t *sp) {
 __attribute__((section(".itcm"), noinline))
 #endif
 static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float dry_mono[DSP_BLOCK_SIZE],
-                              float *dac_l, float *dac_r, const float *hold_env) {
+                              const float *guitar_di, float *dac_l, float *dac_r, const float *hold_env) {
+#ifndef TONEX_PEDAL_IK129
+    (void)guitar_di;
+#endif
     uint32_t t0 = board_cycles();
     const uint32_t buffered = codec_tx_buffered();
 
@@ -4902,6 +4952,9 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
                     uint32_t idx = g_ring_wr & TX_RING_MASK;
                     g_ring_l[idx] = 0;
                     g_ring_r[idx] = 0;
+#ifdef TONEX_PEDAL_IK129
+                    g_ring_di[idx] = 0;
+#endif
                     g_ring_wr++;
                 }
             }
@@ -4942,6 +4995,7 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
     }
     if (!committing) {
         fx_begin_block();
+        if (cold_code_ready()) conv_rev_begin_block();
         if (!sp->enabled) {
             g_merge_on = 0u;
             /* Serial Mode: execute active modular blocks in chain_order[0..13], fast-skipping settled-off slots */
@@ -5165,6 +5219,13 @@ static void process_48_frames(const float in_mono[DSP_BLOCK_SIZE], const float d
             uint32_t idx = ring_wr & TX_RING_MASK;
             g_ring_l[idx] = s_l;
             g_ring_r[idx] = s_r;
+#ifdef TONEX_PEDAL_IK129
+            /* Capture the physical guitar, not the trimmed/re-amp/test input feeding the rig. */
+            float di = guitar_di ? guitar_di[i] : 0.0f;
+            di = (di > 1.0f) ? 1.0f : (di < -1.0f) ? -1.0f : di;
+            float hg = hold_env ? hold_env[i] : g_out_hold_gain;
+            g_ring_di[idx] = (int32_t)(di * (TX_FULL_SCALE * w5 * hg));
+#endif
             ring_wr++;
             ring_room--;
         }
@@ -5312,7 +5373,7 @@ void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP
         }
     }
 
-    process_48_frames(in_blk, in_blk, out_l, out_r, hold_unity ? NULL : hold_env);
+    process_48_frames(in_blk, in_blk, hw_l, out_l, out_r, hold_unity ? NULL : hold_env);
 
     /* In normal mode (usb_reamp == 0), mix Windows Speakers cleanly in TRUE STEREO directly
      * into the 1/4" stereo headphones post-amp using transparent top-5% limiting (0 dB loss below 0.95)! */
@@ -5375,7 +5436,7 @@ void dsp_on_usb_audio_rx(const int16_t *stereo_in, int num_frames) {
             tmp[i] = 0.5f * (g_usb_rx_l[idx] + g_usb_rx_r[idx]);
             g_usb_rx_rd++;
         }
-        if (!g_dsp.test_riff) process_48_frames(tmp, tmp, NULL, NULL, NULL);
+        if (!g_dsp.test_riff) process_48_frames(tmp, tmp, NULL, NULL, NULL, NULL);
     }
 }
 
@@ -5391,7 +5452,7 @@ void dsp_on_usb_audio_tx(int16_t *stereo_out, int num_frames) {
         float test_in[DSP_BLOCK_SIZE];
         if (cold_code_ready()) ks_generate_48(test_in);
         else memset(test_in, 0, sizeof(test_in));
-        process_48_frames(test_in, test_in, NULL, NULL, NULL);
+        process_48_frames(test_in, test_in, NULL, NULL, NULL, NULL);
     }
 
     uint32_t avail = g_ring_wr - g_ring_rd;
@@ -5424,20 +5485,23 @@ EXT_ITCM static uint32_t usb2_in_fill(void) {
     return g_ring_wr - g_ring_rd;
 }
 
-EXT_ITCM static void usb2_in_take(int32_t *lr, int frames) {
+EXT_ITCM __attribute__((optimize("Os"))) static void usb2_in_take(int32_t *samples, int frames) {
     uint32_t rd = g_ring_rd;
     uint32_t avail = g_ring_wr - rd;
     for (int i = 0; i < frames; i++) {
         if (avail > 0u) {
             uint32_t idx = rd & TX_RING_MASK;
-            lr[i * 2]     = (int32_t)((uint32_t)g_ring_l[idx] << 8);
-            lr[i * 2 + 1] = (int32_t)((uint32_t)g_ring_r[idx] << 8);
+            samples[0] = (int32_t)((uint32_t)g_ring_l[idx] << 8);
+            samples[1] = (int32_t)((uint32_t)g_ring_r[idx] << 8);
+#ifdef TONEX_PEDAL_IK129
+            samples[2] = (int32_t)((uint32_t)g_ring_di[idx] << 8);
+#endif
             rd++;
             avail--;
         } else {
-            lr[i * 2] = 0;
-            lr[i * 2 + 1] = 0;
+            for (uint32_t ch = 0u; ch < USB_UAC2_IN_CHANNELS; ch++) samples[ch] = 0;
         }
+        samples += USB_UAC2_IN_CHANNELS;
     }
     g_ring_rd = rd;
 }

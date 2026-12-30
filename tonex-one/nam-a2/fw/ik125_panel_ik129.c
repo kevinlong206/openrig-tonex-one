@@ -2,8 +2,10 @@
 #include "autosave.h"
 #include "board.h"
 #include "cold.h"
+#include "conv_rev.h"
 #include "dsp.h"
 #include "fs_opts.h"
+#include "ik125_alt.h"
 #include "ik125_tuner_text.h"
 #include "knob_pickup.h"
 #include "looper.h"
@@ -392,13 +394,6 @@ COLD_TEXT static const char *block_short_name(const dsp_state_t *st, uint8_t blk
     }
 }
 
-COLD_TEXT static uint8_t default_param_for_block(const dsp_state_t *st, uint8_t blk) {
-    if (blk == FX_NAM1 || blk == FX_NAM2 || blk == FX_CAB1 || blk == FX_CAB2) return 0u;
-    uint8_t cat = fx_effective_cat(blk, st->fx[blk].model);
-    if (cat == FXCAT_DELAY || cat == FXCAT_REVERB || cat == FXCAT_MOD || cat == FXCAT_MOD2) return 2u;
-    return 0u;
-}
-
 COLD_TEXT static void set_overlay(const char *s, uint16_t ticks) {
     size_t n = 0u;
     while (s[n] != '\0' && n < IK125_DISP_CHARS) {
@@ -511,8 +506,7 @@ COLD_TEXT static int ik125_knob_label(const dsp_state_t *st, uint8_t ui_knob, ch
         return 0;
     }
     COLD_RODATA static const char k_main_lbl[4][5] = { "BASS", "MID ", "TREB", "VOL " };
-    COLD_RODATA static const char k_alt_lbl[4][5]  = { "GATE", "COMP", "REV ", "VOL " };
-    memcpy(lbl4, st->alt_layer ? k_alt_lbl[ui_knob & 3u] : k_main_lbl[ui_knob & 3u], 5u);
+    memcpy(lbl4, k_main_lbl[ui_knob & 3u], 5u);
     return 0;
 }
 
@@ -539,16 +533,9 @@ COLD_TEXT static void fmt_trim_db(uint8_t cc, uint16_t ticks) {
     set_overlay(buf, ticks);
 }
 
-COLD_TEXT static void fmt_block_state(const dsp_state_t *st, uint8_t blk, uint16_t ticks) {
-    const char *nm = block_short_name(st, blk);
-    int on = st->fx[blk].enabled ? 1 : 0;
-    char buf[9];
-    for (int i = 0; i < 4; i++) buf[i] = nm[i];
-    buf[4] = ' ';
-    if (on) { buf[5] = 'O'; buf[6] = 'N'; buf[7] = ' '; }
-    else    { buf[5] = 'O'; buf[6] = 'F'; buf[7] = 'F'; }
-    buf[8] = '\0';
-    set_overlay(buf, ticks);
+COLD_TEXT static void step_model(const dsp_state_t *st, int delta) {
+    if (tuner_state()->active) return;
+    set_overlay(st->pedal_lock ? "LOCKED" : st->alt_layer ? conv_rev_step(delta) : dsp_step_nam1(delta), 200u);
 }
 
 COLD_TEXT static void fmt_block_param(const dsp_state_t *st, uint8_t blk, uint8_t pidx, uint16_t ticks) {
@@ -950,24 +937,25 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                 char lbl4[5] = "    ";
                 int is_trim = 0;
                 uint8_t ui_knob = (k > 0u) ? (uint8_t)(k - 1u) : 0u;
+                ik_alt_target_t alt;
+                int builtin_alt = ik_alt_builtin(st, k);
                 if (st->stomp_mode == 3u) {
                     if (k == IK125_KNOB_GAIN) {
                         target = st->gain;
                         memcpy(lbl4, "GAIN", 5u);
                     }
-                } else if (k == IK125_KNOB_GAIN) {
-                    if (!st->alt_layer) {
-                        target = st->gain;
-                        memcpy(lbl4, "GAIN", 5u);
-                    } else {
-                        target = (float)st->input_trim_cc / 127.0f;
-                        memcpy(lbl4, "IN  ", 5u);
-                        is_trim = 1;
+                } else if (k == IK125_KNOB_GAIN && !builtin_alt) {
+                    target = st->gain;
+                    memcpy(lbl4, "GAIN", 5u);
+                } else if (builtin_alt) {
+                    alt = ik_alt_target(st, k);
+                    if (alt.block == IK_ALT_NONE && alt.trem == IK_ALT_NONE) {
+                        g_pickup[k].latched = 0u;
+                        set_overlay("NO FX   ", 150u);
+                        continue;
                     }
-                } else if (k == IK125_KNOB_VOLUME && st->alt_layer && st->stomp_mode != 4u &&
-                           knob_map_get(&st->knobs, 1u, 3u).block == KNOB_BUILTIN) {
-                    target = (float)st->fx[FX_DELAY].p[2] / 127.0f;
-                    memcpy(lbl4, "DLY ", 5u);
+                    target = (float)alt.cc / 127.0f;
+                    memcpy(lbl4, alt.label, 5u);
                 } else {
                     target = g_host.knob_current_pos ? g_host.knob_current_pos(st, ui_knob) : -1.0f;
                     is_trim = ik125_knob_label(st, ui_knob, lbl4);
@@ -1007,28 +995,24 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                     continue;
                 }
 
-                if (k == IK125_KNOB_GAIN) {
-                    if (!st->alt_layer) {
-                        st->gain = pos;
-                        autosave_note_edit(st->active_slot);
-                        dsp_sync_legacy_knobs_to_fx();
-                        g_host.send_param_report(PARAM_GAIN, v);
-                        knob_pickup_commit(&g_pickup[k], st->gain);
-                        fmt_knob_0_10("GAIN", pos, 150u);
-                    } else {
-                        dsp_set_input_trim_cc(v);
-                        g_host.send_param_report(PARAM_INPUT_TRIM, v);
-                        knob_pickup_commit(&g_pickup[k], (float)st->input_trim_cc / 127.0f);
-                        fmt_trim_db(v, 150u);
-                    }
-                } else if (k == IK125_KNOB_VOLUME && st->alt_layer && st->stomp_mode != 4u &&
-                           knob_map_get(&st->knobs, 1u, 3u).block == KNOB_BUILTIN) {
+                if (k == IK125_KNOB_GAIN && !builtin_alt) {
+                    st->gain = pos;
                     autosave_note_edit(st->active_slot);
-                    dsp_set_fx_enable(FX_DELAY, (v > 2u) ? 1u : 0u);
-                    dsp_set_fx_param(FX_DELAY, 2u, v);
-                    g_host.send_fx_state_reply();
-                    knob_pickup_commit(&g_pickup[k], (float)st->fx[FX_DELAY].p[2] / 127.0f);
-                    fmt_knob_0_10("DLY ", pos, 150u);
+                    dsp_sync_legacy_knobs_to_fx();
+                    g_host.send_param_report(PARAM_GAIN, v);
+                    knob_pickup_commit(&g_pickup[k], st->gain);
+                    fmt_knob_0_10("GAIN", pos, 150u);
+                } else if (builtin_alt) {
+                    int result = ik_alt_apply(st, k, alt, v);
+                    if (result != PT_OK && result != PT_SAME) {
+                        set_overlay("NO FX   ", 150u);
+                        continue;
+                    }
+                    autosave_note_edit(st->active_slot);
+                    if (result == PT_OK) g_host.type_switch_notify(result);
+                    else g_host.send_fx_state_reply();
+                    knob_pickup_commit(&g_pickup[k], (float)v / 127.0f);
+                    fmt_knob_0_10(lbl4, pos, 150u);
                 } else {
                     g_host.knob_turned(st, ui_knob, pos, fresh);
                     float after = g_host.knob_current_pos ? g_host.knob_current_pos(st, ui_knob) : pos;
@@ -1054,20 +1038,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
         }
 
         int d_model = ik125_panel_take_enc_delta(IK125_ENC_MODEL);
-        if (d_model != 0) {
-            if (tuner_state()->active) set_tuner_on(0);
-            int cur_pos = 0;
-            for (int i = 0; i < FX_NUM_BLOCKS; i++) {
-                if (st->chain_order[i] == st->pb_focus) { cur_pos = i; break; }
-            }
-            int next_pos = (cur_pos + d_model) % FX_NUM_BLOCKS;
-            if (next_pos < 0) next_pos += FX_NUM_BLOCKS;
-            st->pb_focus = st->chain_order[next_pos];
-            g_param_idx  = default_param_for_block(st, st->pb_focus);
-            g_param_enc_accel.valid = 0u;
-            g_edit_ticks = 400u;
-            fmt_block_state(st, st->pb_focus, 400u);
-        }
+        if (d_model != 0) step_model(st, d_model);
 
         int d_param = ik125_panel_take_enc_delta(IK125_ENC_PARAM);
         if (d_param != 0 && st->pedal_lock) {
@@ -1241,16 +1212,7 @@ COLD_TEXT static void ik125_panel_ui_tick_cold(const board_controls_t *hw_ctrl, 
                         toggle_bypass(st);
                     }
                 } else if (i == IK125_BTN_MODEL) {
-                    if (tuner_state()->active) {
-                        set_tuner_on(0);
-                    } else {
-                        uint8_t blk = (st->pb_focus < FX_NUM_BLOCKS) ? st->pb_focus : FX_DRIVE;
-                        autosave_note_edit(st->active_slot);
-                        dsp_set_fx_enable(blk, st->fx[blk].enabled ? 0u : 1u);
-                        g_host.send_fx_state_reply();
-                        g_edit_ticks = 400u;
-                        fmt_block_state(st, blk, 400u);
-                    }
+                    step_model(st, 1);
                 } else if (i == IK125_BTN_PARAM) {
                     if (tuner_state()->active) {
                         set_tuner_on(0);

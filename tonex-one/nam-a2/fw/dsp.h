@@ -322,6 +322,7 @@ COLD_TEXT const char *dsp_slot_name(int slot);
 COLD_TEXT int  dsp_set_slot_name(int slot, const char *name);
 #ifdef TONEX_PEDAL_IK129
 COLD_TEXT uint8_t dsp_slot_color(int slot);
+COLD_TEXT const char *dsp_step_nam1(int delta);
 #endif
 
 /* 1 when the live preset differs from what slot `slot` holds (sound, chain, split, mics, EQ, knob
@@ -495,6 +496,9 @@ const usb_uac2_dsp_t *dsp_usb2_hooks(void);
  * preset in place): one slice of at most ~0.45 ms. The main loop calls it whenever no audio block
  * is waiting. Returns 1 while more work is pending. */
 int dsp_background_step(void);
+/* One slice of deadline-bound idle work (IR Reverb tail jobs) while no preset switch is running;
+ * the main loop calls it whenever the next audio block is not close. Returns 1 if it did work. */
+int dsp_idle_step(void);
 
 void dsp_process_hw_block(const float hw_l[DSP_BLOCK_SIZE], const float hw_r[DSP_BLOCK_SIZE],
                           float out_l[DSP_BLOCK_SIZE], float out_r[DSP_BLOCK_SIZE]);

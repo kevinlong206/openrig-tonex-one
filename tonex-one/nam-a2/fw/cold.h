@@ -35,7 +35,11 @@
  * before the SDRAM output section. long_call: a Thumb BL cannot reach SDRAM
  * from OCRAM. Callers that see this use movw/movt/blx. */
 #if defined(__arm__)
+#if defined(OPTIMIZE_COLD_FOR_SIZE)
+#define COLD_TEXT   __attribute__((section(".coldtext"), noinline, long_call, optimize("Os")))
+#else
 #define COLD_TEXT   __attribute__((section(".coldtext"), noinline, long_call))
+#endif
 #define COLD_RODATA __attribute__((section(".coldrodata")))
 #define COLD_CALL   __attribute__((long_call))
 #else

@@ -3332,6 +3332,38 @@
               "used": true
             }
           ]
+        },
+        {
+          "model": 7,
+          "id": "ext.ir_reverb",
+          "name": "IR Reverb (Convolution)",
+          "short": "IR Reverb",
+          "params": [
+            {
+              "label": "Pre-delay",
+              "short": "Pre",
+              "default": 0,
+              "used": true
+            },
+            {
+              "label": "Tone",
+              "short": "Tone",
+              "default": 127,
+              "used": true
+            },
+            {
+              "label": "Level",
+              "short": "Level",
+              "default": 64,
+              "used": true
+            },
+            {
+              "label": "Mix",
+              "short": "Mix",
+              "default": 40,
+              "used": true
+            }
+          ]
         }
       ]
     },

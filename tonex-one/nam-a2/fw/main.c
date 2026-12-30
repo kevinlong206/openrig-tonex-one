@@ -35,6 +35,7 @@
 #include "out_route.h"
 #include "flash_owner.h"
 #include "gpio_probe_validate.h"
+#include "conv_rev.h"
 
 extern uint32_t __itcm_start, __itcm_end, __itcm_lma;
 extern uint32_t __data_start, __data_end, __data_lma;
@@ -146,6 +147,7 @@ static volatile uint8_t  g_led_override_active = 0; /* 1 = override on, 0 = norm
 /* The main loop's 100 Hz tick, for handlers outside it (looper double taps). */
 static volatile uint32_t g_ui_tick;
 static uint32_t g_audio_blocks;
+static uint32_t g_audio_behind; /* blocks started with two or more blocks of input waiting */
 #if DSP_BLOCK_SIZE <= 24
 static uint32_t g_bg_last_blk;
 #endif
@@ -2365,6 +2367,10 @@ COLD_TEXT static void proto_send_hello_reply(uint8_t wire_role) {
     h.active_slot = dsp_state()->active_slot;
     h.features    = (uint16_t)(PROTO_FEAT_TUNER | PROTO_FEAT_METERS | PROTO_FEAT_NAMES | PROTO_FEAT_BLOCKS |
                                PROTO_FEAT_CHAIN | PROTO_FEAT_SLOTS_150 | PROTO_FEAT_BEAT | (looper_ready() ? PROTO_FEAT_LOOPER : 0u));
+    h.features |= PROTO_FEAT_IR_REVERB;
+#ifdef TONEX_PEDAL_IK129
+    h.features |= PROTO_FEAT_PEDAL_ALT;
+#endif
     h.installed   = g_booted_from_flash;
     uint8_t msg[PROTO_HELLO_REPLY_LEN];
     usb_midi_send_sysex(msg, proto_hello_reply_msg(msg, &h));
@@ -2966,6 +2972,78 @@ COLD_TEXT static void handle_v16_sysex(const uint8_t *p, int plen) {
     sysex_append_slot_hi(r, &n, slot_arg);
     r[n++] = 0xF7u;
     usb_midi_send_sysex(r, n);
+}
+
+/* IR_REVERB (0x0F): RAM-only upload of the IR Reverb's impulse response (conv_rev.h).
+ *   <0 BEGIN> <channels 1|2> <len 3x7 LE>
+ *   <1 DATA> <ch> <offset 3x7 LE> <n> <flags: bit0 reply> <n samples, each 4x7 LE: signed 28-bit, 2^27 = 1.0>
+ *   <2 COMMIT> (the spectra build in the background; poll STATUS for READY)  <3 STATUS>  <4 CLEAR>
+ * Reply 0x3E <sub> <ok> <state> <channels> <len 3x7> <received 3x7> <max len 3x7>
+ * <6 x (avg 3x7, max 3x7)>: DSP cycles / 16 per block for levels 0..4 and the whole block. Pedal -> host 0x0F is
+ * PRESETS_PAGE, and 0x3E is a host -> pedal command only (the pedal never sent it before). */
+COLD_TEXT static uint32_t ir_u21(const uint8_t *b) {
+    return (uint32_t)(b[0] & 0x7Fu) | ((uint32_t)(b[1] & 0x7Fu) << 7) | ((uint32_t)(b[2] & 0x7Fu) << 14);
+}
+
+COLD_TEXT static void ir_put_u21(uint8_t *o, uint32_t v) {
+    o[0] = (uint8_t)(v & 0x7Fu);
+    o[1] = (uint8_t)((v >> 7) & 0x7Fu);
+    o[2] = (uint8_t)((v >> 14) & 0x7Fu);
+}
+
+COLD_TEXT static void ir_reverb_sysex(const uint8_t *p, int plen) {
+    uint8_t sub = p[0] & 0x7Fu, ok = 0u, reply = 1u;
+    if (sub == 0u && plen >= 5) {
+        ok = (uint8_t)conv_rev_upload_begin(ir_u21(&p[2]), p[1] & 0x7Fu);
+    } else if (sub == 1u && plen >= 7) {
+        uint32_t n = p[5] & 0x7Fu;
+        reply = p[6] & 1u;
+        if (plen >= 7 + (int)(n * 4u) && n <= 64u) {
+            float pcm[64];
+            const uint8_t *q = &p[7];
+            for (uint32_t i = 0u; i < n; i++, q += 4) {
+                uint32_t v = (uint32_t)(q[0] & 0x7Fu) | ((uint32_t)(q[1] & 0x7Fu) << 7) |
+                             ((uint32_t)(q[2] & 0x7Fu) << 14) | ((uint32_t)(q[3] & 0x7Fu) << 21);
+                pcm[i] = (float)((int32_t)(v << 4) >> 4) * (1.0f / 134217728.0f);
+            }
+            ok = (uint8_t)conv_rev_upload_put(p[1] & 0x7Fu, ir_u21(&p[2]), pcm, n);
+        }
+        if (!ok) reply = 1u;
+    } else if (sub == 2u) {
+        ok = (uint8_t)conv_rev_upload_commit();
+    } else if (sub == 3u) {
+        ok = 1u;
+    } else if (sub == 4u) {
+        conv_rev_clear();
+        ok = 1u;
+#ifdef TONEX_PEDAL_IK129
+    } else if (sub == 5u && plen == 14) {
+        ok = (uint8_t)conv_rev_favorite_begin(ir_u21(&p[2]), p[1], p[5], &p[6]);
+    } else if (sub == 6u && plen == 2) {
+        ok = (uint8_t)conv_rev_select(p[1]);
+#endif
+    }
+    if (!reply) return;
+    conv_rev_status_t st;
+    conv_rev_get_status(&st);
+    uint8_t m[79] = { 0xF0, 0x7D, 0x4E, 0x32, 0x3E, sub, ok, st.state & 0x7Fu, st.channels & 0x7Fu };
+    ir_put_u21(&m[9], st.len);
+    ir_put_u21(&m[12], st.received);
+    ir_put_u21(&m[15], st.max_len);
+    for (int i = 0; i < 6; i++) { /* DSP cycles / 16 per block: levels 0..4, whole block (avg, max) */
+        ir_put_u21(&m[18 + 6 * i], st.cyc_avg[i] >> 4);
+        ir_put_u21(&m[21 + 6 * i], st.cyc_max[i] >> 4);
+    }
+    ir_put_u21(&m[54], st.late);
+    ir_put_u21(&m[57], st.assist);
+    ir_put_u21(&m[60], st.bg_max >> 4);
+    ir_put_u21(&m[63], g_audio_behind);
+    m[66] = st.capacity;
+    m[67] = st.count;
+    m[68] = st.selected;
+    for (int i = 0; i < 3; i++) ir_put_u21(&m[69 + 3 * i], st.job_est[i] >> 8); /* tail job cycles / 256 */
+    m[78] = 0xF7;
+    usb_midi_send_sysex(m, sizeof(m));
 }
 
 COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) {
@@ -4401,6 +4479,8 @@ COLD_TEXT static void handle_sysex_cmd(uint8_t cmd, const uint8_t *p, int plen) 
         }
         out[k++] = 0xF7;
         usb_midi_send_sysex(out, k);
+    } else if (cmd == 0x0Fu && plen >= 1) {
+        ir_reverb_sysex(p, plen);
     } else if (cmd == 0x0Eu && plen >= 1) { /* HW (v1.3.74-pedal.8, #25), reply 0x0E <sub> ...:
          * 0 = hardware report (hw_report.h): 0x0E 0 <count> <count x 8 nibbles>;
          * 1 <o0..o3> <save> = set each LED's colour order (board_led_set_order), saved to flash with
@@ -5236,7 +5316,9 @@ void _start(void) {
 }
 
 static __attribute__((noinline)) int pump_audio_if_ready(void) {
-    if (codec_rx_available() < DSP_BLOCK_SIZE) return 0;
+    uint32_t avail = codec_rx_available();
+    if (avail < DSP_BLOCK_SIZE) return 0;
+    if (avail >= 2u * DSP_BLOCK_SIZE) g_audio_behind++;
     codec_read_48(g_audio_hw_l, g_audio_hw_r);
     dsp_process_hw_block(g_audio_hw_l, g_audio_hw_r, g_audio_dac_l, g_audio_dac_r);
     codec_write_48(g_audio_dac_l, g_audio_dac_r);
@@ -5339,6 +5421,9 @@ void fw_main(void) {
         .send_looper_state            = looper_report_editor,
         .tap_tempo                    = tempo_tap_now,
         .reload_slot_and_notify       = reload_slot_and_notify,
+#ifdef TONEX_PEDAL_IK129
+        .type_switch_notify           = type_switch_notify,
+#endif
     };
 #ifdef TONEX_PEDAL_IK129
     (void)init_ctrl;
@@ -5389,6 +5474,15 @@ void fw_main(void) {
             bg_ran = dsp_background_step();
             (void)pump_audio_if_ready();
 #endif
+            /* The IR Reverb's tail jobs take the rest of the idle time, one short slice per pass,
+             * until the next block is due. A slice can run ~9 samples, so start one only while
+             * two blocks of output remain queued: enough for that slice and the next block.
+             * The 24 kHz engine needs nearly all of the idle time. */
+            if (!bg_ran && codec_rx_available() < (uint32_t)DSP_BLOCK_SIZE &&
+                codec_tx_buffered() >= 2u * (uint32_t)DSP_BLOCK_SIZE) {
+                bg_ran = dsp_idle_step();
+                (void)pump_audio_if_ready();
+            }
             if (!bg_ran && g_spec_block != SPEC_OFF && cold_code_ready() && ext_itcm_ready() &&
                 !g_pending_reboot && !g_usb_reattach &&
                 codec_rx_available() <= bg_max_rx && codec_tx_buffered() >= spec_min_tx &&

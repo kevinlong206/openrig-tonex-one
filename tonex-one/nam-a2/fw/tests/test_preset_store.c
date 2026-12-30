@@ -180,6 +180,33 @@ static void test_crud_150_slots(void) {
     CHECK(preset_store_slot_valid(1) == 0, "unwritten slot stays invalid");
 }
 
+static void test_model_steps_only_nam1(void) {
+    sim_reset_flash();
+    preset_store_set_ops(&k_sim_ops);
+    CHECK(preset_store_init(), "init model pool");
+    fill_slot(7, "Keep", DSP_CAP_NONE, 159u, 3u, 8u, 0.5f);
+    preset_v2_t *slot = preset_store_slot(7);
+    preset_v2_t expected = *slot;
+    CHECK(!preset_store_step_nam1(7, 1), "empty pool is a no-op");
+    preset_store_cap(159)->valid = PS_CAP_VALID_MAGIC;
+    CHECK(preset_store_step_nam1(7, -1), "start backwards from no capture");
+    CHECK(!preset_store_step_nam1(7, 1), "sole capture does not retrigger");
+    preset_store_cap(3)->valid = PS_CAP_VALID_MAGIC;
+    strcpy(preset_store_cap(3)->name, "Lead Boost");
+    CHECK(!preset_store_step_nam1(7, 1) && slot->base.nam1_cap_idx == 159,
+          "another preset name for the same weights is not a profile");
+    preset_store_cap(2)->valid = PS_CAP_VALID_MAGIC;
+    preset_store_cap(2)->weights[0] = 1.0f;
+    preset_store_cap(80)->valid = PS_CAP_VALID_MAGIC;
+    preset_store_cap(80)->weights[DSP_A2LITE_WEIGHTS - 1] = 2.0f;
+    CHECK(preset_store_step_nam1(7, 1) && slot->base.nam1_cap_idx == 80, "step from duplicate to distinct weights");
+    CHECK(preset_store_step_nam1(7, 1) && slot->base.nam1_cap_idx == 2, "wrap forward");
+    CHECK(preset_store_step_nam1(7, -1) && slot->base.nam1_cap_idx == 80, "wrap backward");
+    CHECK(preset_store_step_nam1(7, 5), "multiple detents skip holes");
+    expected.base.nam1_cap_idx = 3;
+    CHECK(!memcmp(slot, &expected, sizeof(expected)), "only NAM 1 changes");
+}
+
 static void test_refcount_and_gc(void) {
     sim_reset_flash();
     preset_store_set_ops(&k_sim_ops);
@@ -1038,6 +1065,7 @@ static void test_save_slot_preserves_dirty_unflushed_slot_assets(void) {
 
 int main(void) {
     test_crud_150_slots();
+    test_model_steps_only_nam1();
     test_refcount_and_gc();
     test_draft_sibling_isolation();
     test_legacy_v1_migration();

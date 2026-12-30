@@ -21,6 +21,9 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySe
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod ir_reverb;
+pub use ir_reverb::ReverbStatus;
+
 /// Which pedal the Open Firmware runs on: PING reply byte 23 (the firmware's `board.h` `BOARD_ID_*`),
 /// and the name it enumerates under over USB (MIDI ports, audio devices).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -297,7 +300,7 @@ pub const FXDRV2_SAG: u8 = 5;
 pub const FXCAT_FEEDBACK: u8 = 14;
 pub const FEEDBACK_HOLD: u8 = 4;
 /// Extended FX category (FW v1.3.61, #33): sub-model 0 = Dynamic EQ (`FXEXT_DYNEQ`),
-/// plus v1.4.0 (app v1.6.0) sub-models 1..6.
+/// plus sub-models 1..6 from v1.4.0 and IR Reverb at 7.
 pub const FXCAT_EXT: u8 = 15;
 pub const FXEXT_DYNEQ: u8 = 0;
 pub const FXEXT_AW_GALACTIC: u8 = 1;
@@ -306,6 +309,7 @@ pub const FXEXT_LOFI_DELAY: u8 = 3;
 pub const FXEXT_LOFI_REVERB: u8 = 4;
 pub const FXEXT_RESONATOR: u8 = 5;
 pub const FXEXT_FB_LOOPER: u8 = 6;
+pub const FXEXT_CONV_REVERB: u8 = 7;
 pub const FX_MODEL_DYNEQ: u8 = (FXCAT_EXT << 3) | FXEXT_DYNEQ;
 /// The Twin Echo's model byte, in every slot. A category has room for eight types and the Delay's
 /// eight are taken, so its ninth goes by a number no Gate uses (fw fx.h). Only [`fx_type_parts`]
@@ -651,6 +655,7 @@ pub const fn ext_circuit_defaults(sub: u8) -> [u8; 4] {
         FXEXT_LOFI_REVERB => [72, 52, 48, 56],
         FXEXT_RESONATOR => [80, 48, 64, 56],
         FXEXT_FB_LOOPER => [76, 48, 64, 52],
+        FXEXT_CONV_REVERB => [0, 127, 64, 40],
         _ => [64, 64, 64, 64],
     }
 }
@@ -3047,6 +3052,7 @@ impl TonexFsOptsCfg {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TonexEvent {
     Telemetry(TonexTelemetry),
+    ReverbStatus(ReverbStatus),
     /// The firmware's board check ([`TonexMidi::request_board_check`], Firmware v1.3.74+): its own
     /// audio chip answered, so it runs on the pedal it was built for. `false` = the wrong pedal for
     /// this build: it stays silent and never writes flash.
@@ -5950,6 +5956,20 @@ pub fn parse_incoming(bytes: &[u8]) -> Option<TonexEvent> {
                 };
                 return Some(TonexEvent::SlotSelected(slot.min(u8::MAX as usize) as u8));
             }
+            0x3E if bytes.len() >= 19 && bytes.last() == Some(&0xF7) => {
+                return Some(TonexEvent::ReverbStatus(ReverbStatus {
+                    sub: bytes[5],
+                    ok: bytes[6] == 1,
+                    state: bytes[7],
+                    channels: bytes[8],
+                    frames: unpack_u32_7(&bytes[9..12]) as usize,
+                    received: unpack_u32_7(&bytes[12..15]) as usize,
+                    max_frames: unpack_u32_7(&bytes[15..18]) as usize,
+                    capacity: if bytes.len() >= 70 { bytes[66] } else { 0 },
+                    count: if bytes.len() >= 70 { bytes[67] } else { 0 },
+                    selected: if bytes.len() >= 70 { bytes[68] } else { 0 },
+                }));
+            }
             0x41 if bytes.len() >= 22 => {
                 let valid_mask = (bytes[10] as u16) | ((bytes[11] as u16) << 7) | (((bytes[12] & 0x03) as u16) << 14);
                 let fw_patch = if bytes.len() >= 23 && bytes[21] != 0xF7 {
@@ -7045,6 +7065,13 @@ pub fn extract_wav_ir(path: &Path) -> Result<(String, [i16; CAB_IR_SAMPLES], f32
 /// and shapes it for the pedal ([`WavIr`]).
 pub fn extract_wav_ir_full(path: &Path) -> Result<WavIr> {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Custom IR").to_string();
+    let (mut channels, sample_rate) = read_ir_channels(path, 1, 48_000)?;
+    let mono = channels.remove(0);
+    let resampled = crate::resample::resample(&mono, sample_rate, 48_000, CAB_IR_SAMPLES * 4);
+    shape_cab_ir(name, &resampled)
+}
+
+fn read_ir_channels(path: &Path, max_channels: usize, max_frames: usize) -> Result<(Vec<Vec<f32>>, u32)> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         bail!("{} is not a valid RIFF/WAVE (.wav) file", path.display());
@@ -7088,15 +7115,12 @@ pub fn extract_wav_ir_full(path: &Path) -> Result<WavIr> {
     }
 
     let frame_bytes = ch * bps;
-    let num_frames = (data.len() / frame_bytes).min(48_000); // cap at 1s for IRs
+    let num_frames = (data.len() / frame_bytes).min(max_frames);
     if num_frames == 0 {
         bail!("WAV file has no audio samples");
     }
 
-    let mut mono = Vec::with_capacity(num_frames);
-    for f in 0..num_frames {
-        let base = f * frame_bytes;
-        // Take Left channel (or mono) — preserves exact phase of stereo-exported mono IRs
+    let decode = |base: usize| {
         let s = match (audio_fmt, bits_per_sample) {
             (1, 16) => i16::from_le_bytes([data[base], data[base + 1]]) as f32 / 32768.0,
             (1, 24) => {
@@ -7110,12 +7134,15 @@ pub fn extract_wav_ir_full(path: &Path) -> Result<WavIr> {
             (3, 32) => f32::from_le_bytes([data[base], data[base + 1], data[base + 2], data[base + 3]]),
             _ => 0.0,
         };
-        mono.push(if s.is_finite() { s } else { 0.0 });
-    }
+        if s.is_finite() { s } else { 0.0 }
+    };
+    let samples = (0..ch.min(max_channels))
+        .map(|c| (0..num_frames).map(|f| decode(f * frame_bytes + c * bps)).collect())
+        .collect();
+    Ok((samples, sample_rate))
+}
 
-    // Band-limited resample to 48 kHz (anti-aliased when downsampling).
-    let resampled = crate::resample::resample(&mono, sample_rate, 48_000, CAB_IR_SAMPLES * 4);
-
+fn shape_cab_ir(name: String, resampled: &[f32]) -> Result<WavIr> {
     // Trim excessive leading digital silence (> 8 samples below -80 dB of peak) to keep zero latency!
     let raw_peak = resampled.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
     if raw_peak < 1e-7 {

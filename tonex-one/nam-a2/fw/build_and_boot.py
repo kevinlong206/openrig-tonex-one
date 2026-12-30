@@ -95,6 +95,7 @@ SOURCES = [
     ("controller_proto.c", os.path.join(SCRIPT_DIR, "controller_proto.c"), ["-Os", "-fno-tree-switch-conversion"]),  # all SDRAM: no switch tables in OCRAM .rodata
     ("fx.c",      os.path.join(SCRIPT_DIR, "fx.c"),      ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # half-float delay / reverb storage
     ("fx_v16.c",  os.path.join(SCRIPT_DIR, "fx_v16.c"),  ["-O2", "-ffast-math"]),  # M3 extended FX engines (all SDRAM .coldtext)
+    ("conv_rev.c", os.path.join(SCRIPT_DIR, "conv_rev.c"), ["-O2", "-ffast-math", "-mfp16-format=ieee"]),  # IR Reverb convolution (all SDRAM .coldtext, fp16 spectra)
     ("fx_plate.c", os.path.join(SCRIPT_DIR, "fx_plate.c"), ["-O3", "-ffast-math", "-mfp16-format=ieee"]),  # Studio Plate / Cloud tank (ITCM via the cold blob)
     ("fx_spring.c", os.path.join(SCRIPT_DIR, "fx_spring.c"), ["-Os", "-ffast-math"]),  # Clean-room MIT Spring Reverb tank (ITCM via the cold blob)
     ("fx_twin.c", os.path.join(SCRIPT_DIR, "fx_twin.c"), ["-Os", "-ffast-math", "-mfp16-format=ieee"]),  # Twin Echo (ITCM via the cold blob)
@@ -179,6 +180,11 @@ def ik129_sources():
             continue
         if src_name in IK129_HAL_OVERRIDES:
             src_name, src_path, flags = IK129_HAL_OVERRIDES[src_name]
+        if src_name == "dsp.c":
+            flags = [*flags, "-DOPTIMIZE_COLD_FOR_SIZE"]
+        if src_name == "conv_rev.c":
+            # The wet path starts 16 ms late instead of running the zero-latency partitions.
+            flags = [*flags, f"-DCR_D={os.environ.get('CONV_REV_D') or '2'}", "-DCR_FIRST=2"]
         out.append((src_name, src_path, list(ik_defs) + list(flags)))
     out.append((
         "ik125_panel_ik129.c",

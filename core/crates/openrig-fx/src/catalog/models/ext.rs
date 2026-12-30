@@ -1,5 +1,7 @@
 //! Extended FX (`FXCAT_EXT = 15`, fw v1.3.61): sub-model 0 is Dynamic EQ (`dyneq.h`,
-//! contributed by @ikaridubwarrior-prog, MIT).
+//! contributed by @ikaridubwarrior-prog, MIT). Sub-model 7 is the IR Reverb (`conv_rev.h`):
+//! convolution with an impulse response uploaded to the pedal's RAM (SysEx 0x0F,
+//! `fw/ir_reverb_upload.py`); without one loaded it passes audio through.
 //!
 //!   p0 = Amount     0 .. 100 % of every band's dynamic Range
 //!   p1 = Level      -12 .. +12 dB output trim (64 = 0.0 dB)
@@ -20,7 +22,7 @@ const fn ext_m(sub: u8, id: &'static str, name: &'static str, short: &'static st
     ModelSpec::new(Family::Ext, sub, id, name, short, blurb, params)
 }
 
-const MODELS: [ModelSpec; 7] = [
+const MODELS: [ModelSpec; 8] = [
     ext_m(
         0,
         "ext.dyneq",
@@ -117,6 +119,21 @@ const MODELS: [ModelSpec; 7] = [
     )
     .circuit(6)
     .defaults([76, 48, 64, 52]),
+    ext_m(
+        7,
+        "ext.ir_reverb",
+        "IR Reverb (Convolution)",
+        "IR Reverb",
+        "Convolution reverb that plays the impulse response you load into the pedal (up to 4 s).",
+        [
+            p("Pre-delay", "Pre", num(lin(0.0, 250.0), Unit::Ms)),
+            knob("Tone", "Tone"),
+            p("Level", "Level", num(Curve::CenteredDb { range: 12.0 }, Unit::SignedDb)),
+            knob("Mix", "Mix"),
+        ],
+    )
+    .circuit(7)
+    .defaults([0, 127, 64, 40]),
 ];
 
 pub(super) const FAMILY: FamilySpec =

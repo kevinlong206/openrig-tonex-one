@@ -164,6 +164,14 @@ impl RigModule for TonexOneRig {
         crate::window_pedal::start_watch(ctx);
         self.tonex.set_fw_boot_active(self.fw_boot.is_running());
         self.tonex.pump();
+        if self.tonex.reverb_uploading() {
+            egui::Modal::new(egui::Id::new("reverb-ir-upload")).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading reverb impulse into pedal RAM...");
+                });
+            });
+        }
         if shell.demo_mode {
             crate::demo_scenes::maintain(&mut self.tonex);
         }
@@ -179,6 +187,7 @@ impl RigModule for TonexOneRig {
         if !shell.demo_mode {
             self.fw_boot.poll_sdp(self.tonex.is_connected());
             let busy_op = self.tonex.backup_running()
+                || self.tonex.reverb_uploading()
                 || self.tonex.flash_op_running()
                 || self.tonex.pedal_pull_progress().is_some();
             let is_ble = self.tonex.is_ble_transport() || self.tonex.ble_pedal_port().is_some();
@@ -801,7 +810,7 @@ impl TonexOneRig {
         // in loader mode the user picked it.
         let stock = if was_connected || self.fw_boot.sdp_present { None } else { self.fw_boot.stock };
         let board = if was_connected { self.tonex.board.unwrap_or_default() } else { self.fw_boot.loader_board };
-        let image = crate::sdp::bundled_image(board);
+        let image = crate::sdp::ram_image(board);
         match image {
             None => self.fw_boot.fail(format!("This OpenRig carries no firmware for the {}.", board.usb_name())),
             Some(_) if was_connected && !self.tonex.can_reboot_to_sdp() => {

@@ -61,8 +61,9 @@ fn fx_cost(eff_blk: usize, sub: u8) -> f32 {
         // Retains active-playing values (silent probe read ~1.0 because Feedbacker only tracks when guitar plays)
         FX_FEEDBACK => [5.0, 6.0, 7.0, 6.5, 5.5, 4.0, 6.0, 5.5],
         // FXCAT_EXT: 0 = DynEQ (1.0 % on v1.4.2), 1 = Galactic, 2 = CyberCity, 3 = LoFi Delay,
-        // 4 = LoFi Reverb, 5 = Resonator, 6 = FB Looper
-        FX_DYNEQ => [1.0, 20.0, 14.1, 6.0, 10.0, 12.0, 5.1, 0.0],
+        // 4 = LoFi Reverb, 5 = Resonator, 6 = FB Looper, 7 = IR Reverb (14.8 % average with a 3 s
+        // IR on the TONEX Pedal, 16 kHz engine; it grows with the loaded IR's length)
+        FX_DYNEQ => [1.0, 20.0, 14.1, 6.0, 10.0, 12.0, 5.1, 15.0],
         _ => [0.0; 8],
     };
     row[s]
@@ -221,5 +222,6 @@ mod tests {
         assert_eq!(cost(FX_DYNEQ, FXEXT_LOFI_REVERB), 10.0);
         assert_eq!(cost(FX_DYNEQ, FXEXT_RESONATOR), 12.0);
         assert_eq!(cost(FX_DYNEQ, FXEXT_FB_LOOPER), 5.1);
+        assert_eq!(cost(FX_DYNEQ, crate::tonex::FXEXT_CONV_REVERB), 15.0);
     }
 }

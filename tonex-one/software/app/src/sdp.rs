@@ -29,6 +29,21 @@ pub fn bundled_image(board: Board) -> Option<&'static FirmwareImage> {
     }
 }
 
+/// Keep local test images out of the install and restore paths.
+pub fn ram_image(board: Board) -> Option<&'static FirmwareImage> {
+    #[cfg(feature = "custom-pedal-ram")]
+    if board == Board::ToneXPedal {
+        const LOCAL: FirmwareImage = FirmwareImage {
+            fw_bin: include_bytes!("../../../nam-a2/fw/build_ik129/ik129.bin"),
+            cold_bin: include_bytes!("../../../nam-a2/fw/build_ik129/ik129.cold.bin"),
+            version: "Custom TONEX Pedal (RAM only)",
+            ..TONEX_PEDAL_FW
+        };
+        return Some(&LOCAL);
+    }
+    bundled_image(board)
+}
+
 /// Typed auto-push target avoiding any sentinel collision with user setlist names.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -170,8 +170,18 @@ F0 7D 4E 32 65 <proto_major> <proto_minor> <role> <fw_major> <fw_minor> <fw_patc
 - `fw_*`: the firmware version, for example `1 3 46`.
 - `installed`: `1` running from flash, `0` loaded into RAM for a test (it won't survive power off).
 - `features` (u14 bit field): bit 0 looper, bit 1 tuner stream, bit 2 meters, bit 3 preset names,
-  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`). Check a bit before using its messages; other
+  bit 4 blocks, bit 5 chain topology (`CHAIN_GET`), bit 6 extended slots, bit 7 beat clock.
+  Local builds use bit 12 for IR Reverb (`0x0F` upload, `0x3E` reply) and bit 13 for the
+  full-size pedal's alternate controls and three-channel UAC2 capture. Check before use; other
   bits are reserved and read as 0.
+
+On custom full-size pedals, IR Reverb STATUS (`0x0F 03`) replies of at least 70 bytes
+include favorite capacity, count and current number at offsets 66 through 68
+(one-based, 0 for no selection). 79-byte replies add each tail level's (2..4) cycles
+per job / 256 as 3x7-bit values at offsets 69, 72 and 75. Older replies have no bank. Append a favorite
+with `0x0F 05 <channels> <frames 3x7 LE> <count+1> <8 ASCII display bytes>`,
+then use the normal DATA and COMMIT commands and wait for READY. `0x0F 06 <number>`
+recalls a favorite, as does ALT + MODEL. The bank is volatile and shared by presets.
 
 A controller with a newer `proto_minor` than the pedal's uses only what the pedal's minor version
 supports. A different `proto_major` means incompatible: show "update the pedal / controller" and

@@ -620,6 +620,8 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("PROTO_FEAT_CHAIN", tonex_proto::FEATURE_CHAIN),
         ("PROTO_FEAT_SLOTS_150", tonex_proto::FEATURE_SLOTS_150),
         ("PROTO_FEAT_BEAT", tonex_proto::FEATURE_BEAT),
+        ("PROTO_FEAT_IR_REVERB", tonex_proto::FEATURE_IR_REVERB),
+        ("PROTO_FEAT_PEDAL_ALT", tonex_proto::FEATURE_PEDAL_ALT),
     ];
     let c_feats: BTreeSet<&str> = env
         .keys()
@@ -748,6 +750,7 @@ fn c_headers_and_rust_protocol_constants_match_exactly() {
         ("FXEXT_LOFI_REVERB", tonex::FXEXT_LOFI_REVERB),
         ("FXEXT_RESONATOR", tonex::FXEXT_RESONATOR),
         ("FXEXT_FB_LOOPER", tonex::FXEXT_FB_LOOPER),
+        ("FXEXT_CONV_REVERB", tonex::FXEXT_CONV_REVERB),
         ("FX_MODEL_DYNEQ", tonex::FX_MODEL_DYNEQ),
         ("FXDLY_TWIN", tonex::DELAY_TWIN),
         ("FX_MODEL_TWIN_ECHO", tonex::FX_MODEL_TWIN_ECHO),

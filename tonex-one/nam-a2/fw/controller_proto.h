@@ -79,6 +79,8 @@ enum { PROTO_WIRE_CONTROLLER = 0, PROTO_WIRE_EDITOR = 1 };
 #define PROTO_FEAT_CHAIN     0x20u
 #define PROTO_FEAT_SLOTS_150 0x40u
 #define PROTO_FEAT_BEAT      0x80u /* v1.4.7 (#141): exact beat clock & Beat One (0x4F 04) */
+#define PROTO_FEAT_IR_REVERB 0x1000u
+#define PROTO_FEAT_PEDAL_ALT 0x2000u
 
 /* ERROR codes. */
 #define PROTO_ERR_UNKNOWN 1u /* unknown command */
